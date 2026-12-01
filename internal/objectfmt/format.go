@@ -50,6 +50,14 @@ var ErrInvalid = errors.New("invalid snapshot object")
 // ErrObjectIntegrity identifies stored bytes that disagree with their object key.
 var ErrObjectIntegrity = fmt.Errorf("%w: object integrity check failed", ErrInvalid)
 
+// IntegrityError identifies the exact object whose bytes failed verification.
+type IntegrityError struct{ Ref Ref }
+
+func (e *IntegrityError) Error() string {
+	return fmt.Sprintf("%v: %s wrong size or SHA-256: %s", ErrObjectIntegrity, e.Ref.Kind, e.Ref.Digest)
+}
+func (e *IntegrityError) Unwrap() error { return ErrObjectIntegrity }
+
 func invalid(detail string) error {
 	return fmt.Errorf("%w: %s", ErrInvalid, detail)
 }
@@ -84,7 +92,7 @@ func get(ref Ref, load Load) ([]byte, error) {
 		return nil, err
 	}
 	if len(b) > ChunkSize || Digest(b) != ref.Digest {
-		return nil, fmt.Errorf("%w: %s wrong size or SHA-256: %s", ErrObjectIntegrity, ref.Kind, ref.Digest)
+		return nil, &IntegrityError{Ref: ref}
 	}
 	return b, nil
 }
@@ -413,6 +421,11 @@ func VerifyFile(id string, load Load) error {
 	if err != nil {
 		return err
 	}
+	return VerifyFileContents(info, load)
+}
+
+// VerifyFileContents verifies the complete body of a validated ReadFile manifest.
+func VerifyFileContents(info FileInfo, load Load) error {
 	if len(info.Chunks) == 1 {
 		chunk := info.Chunks[0]
 		data, err := get(chunk, load)
@@ -429,7 +442,7 @@ func VerifyFile(id string, load Load) error {
 		return nil
 	}
 	h := sha256.New()
-	if err = WriteRange(info, 0, info.Size, h, load); err != nil {
+	if err := WriteRange(info, 0, info.Size, h, load); err != nil {
 		return err
 	}
 	whole, _ := rawDigest(info.SHA256)

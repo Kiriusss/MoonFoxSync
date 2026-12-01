@@ -84,6 +84,7 @@ func Open(home string) (*Store, error) {
  PRAGMA synchronous=FULL;
  PRAGMA foreign_keys=ON;
  CREATE TABLE IF NOT EXISTS tree_totals(digest TEXT PRIMARY KEY, bytes INTEGER NOT NULL, files INTEGER NOT NULL);
+ CREATE TABLE IF NOT EXISTS receive_journal(unit TEXT PRIMARY KEY,payload BLOB NOT NULL,step INTEGER NOT NULL);
  CREATE TABLE IF NOT EXISTS transfer_settings(id INTEGER PRIMARY KEY CHECK(id=1), uploads INTEGER NOT NULL CHECK(uploads BETWEEN 1 AND 50), downloads INTEGER NOT NULL CHECK(downloads BETWEEN 1 AND 50));
  INSERT OR IGNORE INTO transfer_settings VALUES(1,4,4);
  CREATE TABLE IF NOT EXISTS workspace_archives(slot TEXT PRIMARY KEY,unit TEXT NOT NULL,snapshot TEXT NOT NULL,member TEXT NOT NULL,source_path TEXT NOT NULL UNIQUE,sha TEXT NOT NULL,size INTEGER NOT NULL,device TEXT NOT NULL,phase TEXT NOT NULL,generation TEXT NOT NULL,entry BLOB NOT NULL,dir_id TEXT NOT NULL,UNIQUE(unit,member));
@@ -96,6 +97,8 @@ func Open(home string) (*Store, error) {
  CREATE TABLE IF NOT EXISTS service_identity(id INTEGER PRIMARY KEY CHECK(id=1), pin TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS codex_file_cache(source TEXT NOT NULL,path TEXT NOT NULL,signature TEXT NOT NULL,digest TEXT NOT NULL,PRIMARY KEY(source,path));
  CREATE TABLE IF NOT EXISTS traffic(id TEXT PRIMARY KEY, snapshot TEXT NOT NULL, at INTEGER NOT NULL, charged INTEGER NOT NULL);
+ CREATE INDEX IF NOT EXISTS traffic_task_budget ON traffic(snapshot,charged);
+ CREATE INDEX IF NOT EXISTS traffic_window_budget ON traffic(at,charged);
  CREATE TABLE IF NOT EXISTS account (id INTEGER PRIMARY KEY CHECK(id=1), url TEXT NOT NULL, ca BLOB, device TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS bindings ` + bindingColumns + `;
  CREATE TABLE IF NOT EXISTS local_deleted_sources(unit TEXT PRIMARY KEY REFERENCES bindings(unit),generation TEXT NOT NULL);
@@ -112,6 +115,7 @@ func Open(home string) (*Store, error) {
  CREATE TABLE IF NOT EXISTS binding_roots(unit TEXT PRIMARY KEY REFERENCES bindings(unit),identity TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS snapshots (id TEXT PRIMARY KEY, unit TEXT NOT NULL REFERENCES bindings(unit), parent TEXT, root TEXT NOT NULL, label TEXT NOT NULL, captured TEXT NOT NULL, request TEXT NOT NULL, state TEXT NOT NULL, receipt BLOB);
  CREATE INDEX IF NOT EXISTS queue_order ON snapshots(unit,captured,id);
+ CREATE INDEX IF NOT EXISTS queued_per_unit ON snapshots(unit,captured,id) WHERE state='queued';
  CREATE TABLE IF NOT EXISTS capture_file_index(unit TEXT NOT NULL REFERENCES bindings(unit) ON DELETE CASCADE,parent TEXT NOT NULL,path TEXT NOT NULL,signature BLOB NOT NULL,digest TEXT NOT NULL,PRIMARY KEY(unit,parent,path)) WITHOUT ROWID;
  CREATE TABLE IF NOT EXISTS snapshot_objects (snapshot TEXT NOT NULL REFERENCES snapshots(id),kind TEXT NOT NULL,digest TEXT NOT NULL,size INTEGER NOT NULL,PRIMARY KEY(snapshot,kind,digest));
  CREATE INDEX IF NOT EXISTS spool_references ON snapshot_objects(kind,digest,snapshot);`)

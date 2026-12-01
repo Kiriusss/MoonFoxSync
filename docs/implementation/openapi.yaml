@@ -243,6 +243,59 @@ paths:
         '403': {$ref: '#/components/responses/Error403'}
         '404': {$ref: '#/components/responses/Error404'}
         '409': {$ref: '#/components/responses/Error409'}
+  /units/{unitId}/history-space:
+    parameters:
+    - {$ref: '#/components/parameters/UnitId'}
+    get:
+      operationId: previewHistorySpace
+      tags: [历史]
+      summary: 预览已隐藏历史中本批可回收的独占大数据块
+      responses:
+        '200':
+          description: 对象文件字节数、保护分类和当前设备的确认凭据。
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [objects, bytes, later, mergeBase, shared, inFlight, token]
+                properties:
+                  objects: {type: integer, maximum: 8192}
+                  bytes: {type: integer, format: int64}
+                  later: {type: integer}
+                  mergeBase: {type: integer}
+                  shared: {type: integer}
+                  inFlight: {type: integer}
+                  token: {type: string}
+        '401': {$ref: '#/components/responses/Error401'}
+        '404': {$ref: '#/components/responses/Error404'}
+    post:
+      operationId: reclaimHistorySpace
+      tags: [历史]
+      summary: 核对既有预览并将对应对象加入持久回收队列
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [planToken]
+              properties:
+                planToken: {type: string}
+      responses:
+        '200':
+          description: 已登记的对象及字节数，后台重新检查引用并清理。
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [queued, queuedBytes]
+                properties:
+                  queued: {type: integer}
+                  queuedBytes: {type: integer, format: int64}
+        '401': {$ref: '#/components/responses/Error401'}
+        '403': {$ref: '#/components/responses/Error403'}
+        '404': {$ref: '#/components/responses/Error404'}
+        '409': {$ref: '#/components/responses/Error409'}
   /units/{unitId}/history-policy:
     parameters:
     - {$ref: '#/components/parameters/UnitId'}
@@ -895,6 +948,30 @@ paths:
       - $ref: '#/components/parameters/SnapshotId'
       - $ref: '#/components/parameters/Digest'
       - $ref: '#/components/parameters/ObjectKind'
+    put:
+      operationId: repairSnapshotObject
+      summary: 用已验证的本机副本修复快照中的对象
+      description: 要求 sync 权限和可见快照的对象引用。请求正文须与目标摘要匹配，NAS 原子写回。健康对象允许安全重试。
+      parameters:
+      - $ref: '#/components/parameters/UnitId'
+      - $ref: '#/components/parameters/SnapshotId'
+      - $ref: '#/components/parameters/Digest'
+      - $ref: '#/components/parameters/ObjectKind'
+      requestBody:
+        required: true
+        content:
+          application/octet-stream:
+            schema: {type: string, format: binary}
+      responses:
+        '204': {description: 对象可读且摘要匹配。}
+        '400': {$ref: '#/components/responses/Error400'}
+        '401': {$ref: '#/components/responses/Error401'}
+        '403': {$ref: '#/components/responses/Error403'}
+        '404': {$ref: '#/components/responses/Error404'}
+        '413': {$ref: '#/components/responses/Error413'}
+        '422': {$ref: '#/components/responses/Error422'}
+        '500': {$ref: '#/components/responses/Error500'}
+        '503': {$ref: '#/components/responses/Error503'}
   /units/{unitId}/merge/preview:
     get:
       operationId: previewMergeMember
@@ -1638,6 +1715,7 @@ components:
           - CONFLICT
           - PARENT_MISSING
           - OBJECTS_MISSING
+          - STORED_OBJECT_DAMAGED
           - DIRECTORY_CHANGED
           - SESSION_EXPIRED
           - CURSOR_EXPIRED
@@ -1659,6 +1737,7 @@ components:
           - stop
           - retry
           - upload_missing
+          - repair_object
           - upload_parent
           - restart_session
           - relist
@@ -1730,13 +1809,15 @@ components:
           expectedHead:
             anyOf: [{$ref: '#/components/schemas/Id'}, {const: ''}]
             description: 可选的当前主线校验值。空资料库使用空字符串。
+          planToken: {$ref: '#/components/schemas/Digest', description: 当前客户端确认时发送预览令牌。}
       unevaluatedProperties: false
     HistoryPolicyPreview:
       allOf:
       - {$ref: '#/components/schemas/HistoryPolicy'}
       - type: object
-        required: [protectedCount, removeCount, head]
+        required: [protectedCount, removeCount, head, planToken]
         properties:
+          planToken: {$ref: '#/components/schemas/Digest'}
           protectedCount: {type: integer, minimum: 0, description: 当前主线、活动保留及未合并分叉去重后的总数。}
           removeCount: {type: integer, minimum: 0, description: 按预览时状态应用此规则会从时间线移除的点数。}
           head: {anyOf: [{$ref: '#/components/schemas/Id'}, {const: ''}]}

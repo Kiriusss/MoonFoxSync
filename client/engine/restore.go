@@ -13,11 +13,14 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 	"unicode/utf8"
+
+	"kirius.local/kiriusdrive/internal/portable"
 )
 
 type entry struct {
@@ -31,6 +34,9 @@ type entry struct {
 }
 
 func localSegment(name string) bool {
+	if runtime.GOOS == "windows" && (strings.TrimRight(name, " .") != name || strings.ContainsAny(name, `<>:"|?*`) || strings.IndexFunc(name, func(r rune) bool { return r < 32 }) >= 0) {
+		return false
+	}
 	return name != "" && name != "." && name != ".." && utf8.ValidString(name) && !strings.ContainsRune(name, '\x00') && !strings.Contains(name, "/") && filepath.Base(name) == name && filepath.IsLocal(name) && !strings.EqualFold(name, ".git")
 }
 func remotePathOK(s string) bool {
@@ -46,14 +52,20 @@ func remotePathOK(s string) bool {
 }
 
 type RestoreResult struct {
-	Path        string `json:"path"`
-	Files       int    `json:"files"`
-	Directories int    `json:"directories"`
-	Bytes       int64  `json:"bytes"`
-	Snapshot    string `json:"snapshotId"`
+	SkippedLinks int    `json:"skippedLinks,omitempty"`
+	LinkReport   string `json:"linkReport,omitempty"`
+	Path         string `json:"path"`
+	Files        int    `json:"files"`
+	Directories  int    `json:"directories"`
+	Bytes        int64  `json:"bytes"`
+	Snapshot     string `json:"snapshotId"`
 }
 
 func (r *Remote) Restore(ctx context.Context, unit, snapshot, member, destination string) (RestoreResult, error) {
+	return r.RestoreWithLinkPolicy(ctx, unit, snapshot, member, destination, false)
+}
+
+func (r *Remote) RestoreWithLinkPolicy(ctx context.Context, unit, snapshot, member, destination string, skipExternal bool) (RestoreResult, error) {
 	var res RestoreResult
 	if r.store != nil {
 		activity, e := r.store.projectActivity(unit)
@@ -96,7 +108,7 @@ func (r *Remote) Restore(ctx context.Context, unit, snapshot, member, destinatio
 	}
 	group, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
-	tree := restoreTree{remote: r, progress: progress, unit: unit, snapshot: snapshot, root: tmp, limit: limit, workers: make(chan struct{}, limit)}
+	tree := restoreTree{skipExternal: skipExternal, parts: r.partsFor(unit, snapshot, member, dst), remote: r, progress: progress, unit: unit, snapshot: snapshot, root: tmp, limit: limit, workers: make(chan struct{}, limit)}
 	if member == "" {
 		err = tree.directory(group, cancel, "", tmp, 0)
 	} else {
@@ -130,6 +142,14 @@ func (r *Remote) Restore(ctx context.Context, unit, snapshot, member, destinatio
 	if err = tree.checkLinks(); err != nil {
 		return res, err
 	}
+	if len(tree.skipped) > 0 {
+		report, err := tree.writeLinkReport()
+		if err != nil {
+			return res, err
+		}
+		res.SkippedLinks = len(tree.skipped)
+		res.LinkReport = filepath.Join(dst, report)
+	}
 	progress.phase("finalizing")
 	if err = ctx.Err(); err != nil {
 		return res, err
@@ -137,10 +157,14 @@ func (r *Remote) Restore(ctx context.Context, unit, snapshot, member, destinatio
 	if err = publishNew(tmp, dst); err != nil {
 		return res, err
 	}
+	tree.parts.finish()
 	return res, nil
 }
 
 type restoreTree struct {
+	skipExternal         bool
+	skipped              []skippedLink
+	parts                restoreParts
 	remote               *Remote
 	progress             *transfer
 	unit, snapshot, root string
@@ -149,7 +173,7 @@ type restoreTree struct {
 	wg                   sync.WaitGroup
 	directories          int
 	files, bytes         atomic.Int64
-	checkTargets         []string
+	checkTargets         []deferredLink
 }
 
 func (r *Remote) downloadLimit(ctx context.Context) (int, error) {
@@ -185,9 +209,36 @@ func (t *restoreTree) directory(ctx context.Context, cancel context.CancelCauseF
 	if depth > 512 {
 		return errors.New("目录嵌套过深")
 	}
-	return t.visit(ctx, parent, func(item entry) error {
-		return t.materialize(ctx, cancel, item, filepath.Join(local, path.Base(item.Path)), depth)
+	// Preflight siblings across all listing pages before writing this directory.
+	var children []entry
+	first := map[string]string{}
+	groups := map[string][]string{}
+	err := t.visit(ctx, parent, func(item entry) error {
+		name := path.Base(item.Path)
+		key := portable.Key(name)
+		if prior, ok := first[key]; ok {
+			if len(groups[key]) == 0 {
+				groups[key] = []string{prior}
+			}
+			groups[key] = append(groups[key], name)
+		} else {
+			first[key] = name
+		}
+		children = append(children, item)
+		return nil
 	})
+	if err != nil {
+		return err
+	}
+	if err = checkRestoreNameGroups(ctx, local, parent, groups); err != nil {
+		return err
+	}
+	for _, item := range children {
+		if err := t.materialize(ctx, cancel, item, filepath.Join(local, path.Base(item.Path)), depth); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (t *restoreTree) materialize(ctx context.Context, cancel context.CancelCauseFunc, item entry, local string, depth int) error {
@@ -206,6 +257,10 @@ func (t *restoreTree) materialize(ctx context.Context, cancel context.CancelCaus
 		return restoreTime(local, item.Mtime)
 	case "symlink":
 		if item.Target == "" || os.IsPathSeparator(item.Target[0]) || filepath.VolumeName(item.Target) != "" || !inside(t.root, filepath.Join(filepath.Dir(local), item.Target)) {
+			if t.skipExternal {
+				t.skipped = append(t.skipped, skippedLink{item.Path, item.Target, "指向恢复目录外"})
+				return nil
+			}
 			return fmt.Errorf("链接指向恢复范围外，未写入目标目录: %s", item.Path)
 		}
 		if err := os.Symlink(item.Target, local); err != nil {
@@ -218,7 +273,7 @@ func (t *restoreTree) materialize(ctx context.Context, cancel context.CancelCaus
 			if err != nil {
 				return err
 			}
-			t.checkTargets = append(t.checkTargets, rel)
+			t.checkTargets = append(t.checkTargets, deferredLink{rel, item.Path, item.Target})
 		}
 		return nil
 	case "file":
@@ -243,14 +298,7 @@ func (t *restoreTree) materialize(ctx context.Context, cancel context.CancelCaus
 		}
 		t.wg.Go(func() {
 			defer func() { <-t.workers }()
-			err := t.remote.downloadTo(ctx, t.progress, t.unit, t.snapshot, item.Path, f, *item.Size, item.Digest, t.limit)
-			closeErr := f.Close()
-			if err == nil {
-				err = closeErr
-			}
-			if err == nil {
-				err = restoreTime(local, item.Mtime)
-			}
+			err := t.restoreFile(ctx, item, local, f)
 			if err != nil {
 				cancel(err)
 				return
@@ -273,10 +321,22 @@ func (t *restoreTree) checkLinks() error {
 		return err
 	}
 	defer root.Close()
-	for _, rel := range t.checkTargets {
-		if _, err := root.Stat(rel); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return fmt.Errorf("无法安全还原链接 %s: %w", rel, err)
+	// Classify all ambiguous links before removing any: a removed target
+	// could otherwise make a later alias appear to be a harmless dangling link.
+	var skipped []deferredLink
+	for _, link := range t.checkTargets {
+		if _, err := root.Stat(link.local); err != nil && !errors.Is(err, os.ErrNotExist) {
+			if !t.skipExternal {
+				return fmt.Errorf("无法安全还原链接 %s: %w", link.path, err)
+			}
+			skipped = append(skipped, link)
 		}
+	}
+	for _, link := range skipped {
+		if err := root.Remove(link.local); err != nil {
+			return err
+		}
+		t.skipped = append(t.skipped, skippedLink{link.path, link.target, "无法在恢复目录内安全解析"})
 	}
 	return nil
 }

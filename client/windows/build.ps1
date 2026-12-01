@@ -34,7 +34,7 @@ if ($dotnet -and (& dotnet --list-sdks)) {
         $trayResources = @(Get-ChildItem (Join-Path $repo 'assets/brand/tray/TrayFox*.ico') | ForEach-Object { "/resource:$($_.FullName),$($_.Name)" })
         $wpfDir = Join-Path (Split-Path $csc) 'WPF'
         $xamlResources = @(Get-ChildItem -LiteralPath $PSScriptRoot -Filter *.xaml -File | ForEach-Object { "/resource:$($_.FullName),$($_.Name)" })
-        & $csc "/lib:$wpfDir" /r:WindowsBase.dll /r:PresentationCore.dll /r:PresentationFramework.dll /r:WindowsFormsIntegration.dll /r:System.Xaml.dll @xamlResources /nologo /codepage:65001 /utf8output /target:winexe /platform:anycpu /langversion:5 /optimize+ /win32icon:xinhu.ico /win32manifest:application.manifest /resource:xinhu64.png,xinhu64.png /r:System.Drawing.dll /r:System.Windows.Forms.dll /r:System.Web.Extensions.dll "/out:$out\心狐同步.exe" @trayResources @sources $productInfo
+        & $csc "/lib:$wpfDir" /r:WindowsBase.dll /r:PresentationCore.dll /r:PresentationFramework.dll /r:WindowsFormsIntegration.dll /r:System.Xaml.dll @xamlResources /nologo /codepage:65001 /utf8output /target:winexe /platform:anycpu /langversion:5 /optimize+ /win32icon:xinhu.ico /win32manifest:application.manifest /resource:xinhu64.png,xinhu64.png /r:System.Drawing.dll /r:System.Windows.Forms.dll /r:System.Web.Extensions.dll "/out:$out\心狐同步.exe" "/resource:$repo\LICENSE,MoonFoxSync.LICENSE.txt" @trayResources @sources $productInfo
         if ($LASTEXITCODE -ne 0) { throw 'Windows 界面编译失败。' }
     } finally {
         Pop-Location

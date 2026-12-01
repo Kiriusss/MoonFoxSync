@@ -328,6 +328,19 @@ func writeIgnored(ctx context.Context, tx *sql.Tx, unit string, policy IgnoredPo
 // ImportProject commits a new association and its chosen policy together.
 // Otherwise an automatic scan could back up files explicitly unchecked in the importer.
 func (s *Store) ImportProject(ctx context.Context, previous, target, path, base string, requested *IgnoredPolicy) (Binding, error) {
+	source, err := os.Lstat(path)
+	if err != nil {
+		return Binding{}, err
+	}
+	profile := "project"
+	if source.Mode().IsRegular() {
+		profile = "file"
+		if requested != nil {
+			return Binding{}, errors.New("单文件来源没有 Git 忽略规则")
+		}
+	} else if !source.IsDir() {
+		return Binding{}, errors.New("请选择实际目录或普通文件")
+	}
 	if requested != nil {
 		from := previous
 		if from == "" {
@@ -344,11 +357,10 @@ func (s *Store) ImportProject(ctx context.Context, previous, target, path, base 
 		requested = &policy
 	}
 	var b Binding
-	var err error
 	if previous != "" {
 		b, err = s.reassociateWithPolicy(ctx, previous, target, path, base, requested)
 	} else {
-		b, err = s.bindSourceWithPolicy(ctx, target, path, "project", false, base, requested)
+		b, err = s.bindSourceWithPolicy(ctx, target, path, profile, false, base, requested)
 	}
 	if err != nil || requested == nil {
 		return b, err

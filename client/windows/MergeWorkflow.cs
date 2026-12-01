@@ -328,6 +328,9 @@ internal sealed class MergeWorkflow : Form
                 }
                 foreach (var entry in (result["autoPaths"] as System.Collections.IEnumerable) ?? new object[0])
                     automatic.Items.Add(Convert.ToString(entry));
+                if (result.ContainsKey("portableRenames"))
+                    foreach (var renamed in result.Rows("portableRenames"))
+                        automatic.Items.Add("重名改名：" + renamed.Field("from") + " → " + renamed.Field("to"));
                 plan = result;
                 request = Guid.NewGuid().ToString("D");
                 lastName = null;

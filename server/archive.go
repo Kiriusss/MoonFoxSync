@@ -4,6 +4,7 @@ import (
 	"archive/zip"
 	"compress/flate"
 	"context"
+	"encoding/json"
 	"io"
 	"log"
 	"math"
@@ -17,6 +18,7 @@ import (
 	"unicode/utf8"
 
 	"kirius.local/kiriusdrive/internal/objectfmt"
+	"kirius.local/kiriusdrive/internal/portable"
 )
 
 // Encode path syntax that common ZIP extractors interpret specially, including
@@ -63,8 +65,9 @@ func archiveShortName(name, original string, limit int) string {
 }
 
 type archiveStream struct {
-	out  *zip.Writer
-	load objectfmt.Load
+	out   *zip.Writer
+	load  objectfmt.Load
+	names *[]portableRename
 }
 
 func archiveFileMethod(name string) uint16 {
@@ -77,9 +80,12 @@ func archiveFileMethod(name string) uint16 {
 }
 
 func (a archiveStream) directory(ctx context.Context, prefix string, entries []objectfmt.Entry) error {
-	// Only shortened names can collide. Original names are unique in the
-	// snapshot tree, and the shortening marker cannot occur in an encoded name.
+	return a.writeDirectory(ctx, prefix, "", entries)
+}
+
+func (a archiveStream) writeDirectory(ctx context.Context, prefix, originalPrefix string, entries []objectfmt.Entry) error {
 	var shortened map[string]bool
+	exported := make(map[string]bool)
 	for _, entry := range entries {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -95,6 +101,32 @@ func (a archiveStream) directory(ctx context.Context, prefix string, entries []o
 				name = base + "-" + strconv.Itoa(i)
 			}
 			shortened[name] = true
+		}
+		if a.names != nil {
+			key := portable.Key(name)
+			if exported[key] {
+				ext := path.Ext(name)
+				if len(ext) > 45 {
+					ext = ""
+				}
+				stem := strings.TrimSuffix(name, ext)
+				tag := "%~case-" + hash([]byte(entry.Name))[:16]
+				for n := 0; ; n++ {
+					suffix := tag
+					if n > 0 {
+						suffix += "-" + strconv.Itoa(n)
+					}
+					candidate := archiveShortName(stem, entry.Name, 255-len(ext)-len(suffix)) + suffix + ext
+					if !exported[portable.Key(candidate)] {
+						name = candidate
+						break
+					}
+				}
+			}
+			exported[portable.Key(name)] = true
+			if name != entry.Name {
+				*a.names = append(*a.names, portableRename{path.Join(originalPrefix, entry.Name), prefix + name})
+			}
 		}
 		h := &zip.FileHeader{Name: prefix + name}
 		if name != entry.Name {
@@ -114,7 +146,7 @@ func (a archiveStream) directory(ctx context.Context, prefix string, entries []o
 			if err != nil {
 				return err
 			}
-			if err := a.directory(ctx, h.Name, children); err != nil {
+			if err := a.writeDirectory(ctx, h.Name, path.Join(originalPrefix, entry.Name), children); err != nil {
 				return err
 			}
 		case "symlink":
@@ -195,7 +227,7 @@ func (s *Store) archive(w http.ResponseWriter, r *http.Request, dev string) erro
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		return s.read(ref)
+		return s.readForFormat(ref)
 	}
 	entries, err := objectfmt.ReadDir(root, load)
 	if err != nil {
@@ -234,7 +266,16 @@ func (s *Store) archive(w http.ResponseWriter, r *http.Request, dev string) erro
 		if flusher, ok := w.(http.Flusher); ok {
 			flusher.Flush()
 		}
-		err = (archiveStream{out: z, load: load}).directory(ctx, header.Name, entries)
+		var names []portableRename
+		stream := archiveStream{out: z, load: load, names: &names}
+		err = stream.directory(ctx, header.Name, entries)
+		if err == nil && len(names) > 0 {
+			var index io.Writer
+			index, err = z.Create("MoonFoxSync-filenames.json")
+			if err == nil {
+				err = json.NewEncoder(index).Encode(names)
+			}
+		}
 	}
 	if err == nil {
 		err = z.Close()

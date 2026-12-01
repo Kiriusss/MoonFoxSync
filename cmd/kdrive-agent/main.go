@@ -39,10 +39,8 @@ func main() {
 	watch := flag.Bool("watch-pass", false, "一次检查，从标准输入读取持续监听且未变动的来源，输出本轮检查结果")
 	cancelOnClose := flag.Bool("cancel-on-stdin-close", false, "父进程关闭标准输入时终止当前采集")
 	flag.Parse()
-	if *watch && *cancelOnClose {
-		fmt.Fprintln(os.Stderr, "--watch-pass and --cancel-on-stdin-close both require stdin")
-		os.Exit(2)
-	}
+	// A resident Windows client sends one JSON object and keeps the pipe
+	// open, then closes it to cancel on power changes or process exit.
 	var clean map[string]string
 	if *watch {
 		if !*once {

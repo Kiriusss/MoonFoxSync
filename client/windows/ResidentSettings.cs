@@ -55,7 +55,7 @@ namespace XinhuSync
 
         public string[] AgentArguments()
         {
-            var args = new List<string> { "--once", "--cancel-on-stdin-close" };
+            var args = new List<string> { "--once", "--watch-pass", "--cancel-on-stdin-close" };
             AppendHomeRoute(args);
             if (Small) args.Add("--away-small");
             return args.ToArray();

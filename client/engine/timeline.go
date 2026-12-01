@@ -11,8 +11,10 @@ type HistoryPolicy struct {
 }
 type PolicyPreview struct {
 	HistoryPolicy
-	Remove    int `json:"removeCount"`
-	Protected int `json:"protectedCount"`
+	PlanToken string `json:"planToken,omitempty"`
+	Head      string `json:"head"`
+	Remove    int    `json:"removeCount"`
+	Protected int    `json:"protectedCount"`
 }
 type RebuiltPoint struct {
 	Snapshot string   `json:"snapshotId"`
@@ -70,6 +72,10 @@ func (r *Remote) PreviewPolicy(ctx context.Context, unit string, p HistoryPolicy
 	return out, err
 }
 func (r *Remote) SetHistoryPolicy(ctx context.Context, unit string, p HistoryPolicy, head string) (HistoryPolicy, error) {
+	return r.SetReviewedHistoryPolicy(ctx, unit, p, head, "")
+}
+
+func (r *Remote) SetReviewedHistoryPolicy(ctx context.Context, unit string, p HistoryPolicy, head, token string) (HistoryPolicy, error) {
 	var out HistoryPolicy
 	if e := validID(unit); e != nil {
 		return out, e
@@ -78,6 +84,9 @@ func (r *Remote) SetHistoryPolicy(ctx context.Context, unit string, p HistoryPol
 		return out, e
 	}
 	body := map[string]any{"mode": p.Mode, "value": p.Value}
+	if token != "" {
+		body["planToken"] = token
+	}
 	if head != "" {
 		if e := validID(head); e != nil {
 			return out, e

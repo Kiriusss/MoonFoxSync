@@ -537,6 +537,7 @@ async function timeline(u, signal) {
   tools.append(
     unitPicker(units, u.unitId, (id) => go('timeline', id)),
     btn('历史保存策略', () => retention(u)),
+    btn('历史空间', () => historySpace(u)),
   );
   const history = panel('最近时间点');
   const view = heading(
@@ -898,6 +899,31 @@ function policyText(p) {
         ? '保留最近 ' + p.value + ' 天'
         : '未知策略';
 }
+async function historySpace(u) {
+  const ctx = dialog('历史空间');
+  body.append(el('p', 'muted', '正在检查已隐藏版本的数据块…'));
+  try {
+    const plan = await json(unitURL(u, 'history-space'), 'GET', undefined, ctx.signal);
+    if (!ctx.live()) return;
+    block(body,
+      detailRow('本次可回收', size(plan.bytes) + ' · ' + plan.objects + ' 个独占数据块'),
+      detailRow('合并基线及小块', plan.mergeBase + ' 个对象'),
+      detailRow('其他版本及归档保留', plan.shared + ' 个对象'),
+      detailRow('上传会话引用', plan.inFlight + ' 个对象'),
+      el('p', 'muted', '按对象文件字节估算。ZFS 压缩和文件系统快照会影响卷上的实际可用空间。'));
+    if (plan.later) body.append(el('p', 'muted', '后续批次还有 ' + plan.later + ' 个可回收对象。'));
+    if (write(u) && plan.objects) {
+      actions.append(formButton(ctx, '确认回收 ' + size(plan.bytes), async () => {
+        const ack = await json(unitURL(u, 'history-space'), 'POST', { planToken: plan.token }, ctx.signal);
+        if (!ctx.live()) return;
+        actions.replaceChildren();
+        block(body, el('p', 'info', ack.queued + ' 个对象已进入后台回收队列，合计 ' + size(ack.queuedBytes) + '。'));
+      }, 'button danger', true));
+    }
+  } catch (e) {
+    dialogError(ctx, e, () => historySpace(u));
+  }
+}
 async function retention(u) {
   const ctx = dialog('历史保存策略');
   body.append(el('p', 'muted', '正在读取保存策略…'));
@@ -956,6 +982,7 @@ async function retention(u) {
         );
         if (!ctx.live()) return;
         if (
+          typeof preview.planToken !== 'string' || !preview.planToken ||
           preview.mode !== choice.mode ||
           preview.value !== v ||
           !Number.isSafeInteger(preview.removeCount) ||
@@ -983,7 +1010,7 @@ async function retention(u) {
             confirm,
             '确认应用策略',
             async () => {
-              const data = { ...choice, expectedHead: u.head || '' };
+              const data = { ...choice, expectedHead: preview.head, planToken: preview.planToken };
               const result = await json(unitURL(u, 'history-policy'), 'PUT', data);
               if (result.mode !== choice.mode || result.value !== v)
                 throw new Error('保存回执与预览不符。');
@@ -1027,6 +1054,9 @@ async function mergePlan(u, s) {
       return;
     }
     if (plan.baseAmbiguous) body.append(el('p', 'info', '存在多个共同祖先，请逐项核对全部差异。'));
+    if (plan.portableRenames?.length) {
+      body.append(el('h3', '', '重名文件将改名保留'), el('pre', '', plan.portableRenames.map(n => n.from + ' → ' + n.to).join('\n')));
+    }
     const automatic = el('details');
     automatic.append(
       el('summary', '', '自动合并 · ' + plan.autoPaths.length),

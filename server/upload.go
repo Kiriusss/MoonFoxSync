@@ -234,7 +234,8 @@ func (s *Store) missing(w http.ResponseWriter, r *http.Request, dev string) erro
 		if sz != o.Size {
 			return conflict("object offer length changed")
 		}
-		if !ready {
+		_, damaged := s.damagedObjects.Load(o.Ref)
+		if !ready || damaged {
 			out = append(out, o.Ref)
 		}
 	}
@@ -249,16 +250,23 @@ func (s *Store) missing(w http.ResponseWriter, r *http.Request, dev string) erro
 func (s *Store) path(o objectfmt.Ref) string {
 	return filepath.Join(s.dir, "objects", o.Kind, o.Digest[:2], o.Digest)
 }
-func (s *Store) read(o objectfmt.Ref) ([]byte, error) {
+
+// readForFormat is for objectfmt decoders, which verify the digest of every
+// object before using it. Direct object consumers must use read instead.
+func (s *Store) readForFormat(o objectfmt.Ref) ([]byte, error) {
 	if !goodRef(o) {
 		return nil, invalid("invalid object key")
 	}
-	b, e := os.ReadFile(s.path(o))
+	return os.ReadFile(s.path(o))
+}
+
+func (s *Store) read(o objectfmt.Ref) ([]byte, error) {
+	b, e := s.readForFormat(o)
 	if e != nil {
 		return nil, e
 	}
 	if len(b) > blockMax || hash(b) != o.Digest {
-		return nil, errors.New("corrupt object on disk")
+		return nil, &objectfmt.IntegrityError{Ref: o}
 	}
 	return b, nil
 }
@@ -281,15 +289,21 @@ func (s *Store) ensureObjectDir(dir string) error {
 }
 func (s *Store) install(o objectfmt.Ref, b []byte) error {
 	dest := s.path(o)
-	if _, e := os.Stat(dest); e == nil {
-		if _, e = s.read(o); e != nil {
-			return e
+	replace := false
+	if _, err := os.Stat(dest); err == nil {
+		if _, err = s.read(o); err == nil {
+			return syncDir(filepath.Dir(dest))
+		} else if !errors.Is(err, objectfmt.ErrObjectIntegrity) {
+			return err
 		}
-		// A concurrent installer may have linked the file just before we
-		// saw it. Sync its name before acknowledging our own offer.
-		return syncDir(filepath.Dir(dest))
-	} else if !errors.Is(e, os.ErrNotExist) {
-		return e
+		// Replace only demonstrably bad bytes with a newly verified preimage
+		// of the same content address. Ordinary I/O errors stay visible.
+		if len(b) > blockMax || hash(b) != o.Digest {
+			return invalid("repair digest mismatch")
+		}
+		replace = true
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
 	}
 	if e := s.ensureObjectDir(filepath.Dir(filepath.Dir(dest))); e != nil {
 		return e
@@ -313,7 +327,11 @@ func (s *Store) install(o objectfmt.Ref, b []byte) error {
 	if e != nil {
 		return e
 	}
-	if e = os.Link(tmp, dest); e != nil {
+	if replace {
+		if e = os.Rename(tmp, dest); e != nil {
+			return e
+		}
+	} else if e = os.Link(tmp, dest); e != nil {
 		if !errors.Is(e, os.ErrExist) {
 			return e
 		}
@@ -345,6 +363,7 @@ func (s *Store) stageObject(a session, o objectfmt.Ref, b []byte) (string, error
 	if e = s.install(o, b); e != nil {
 		return "transient", e
 	}
+	s.damagedObjects.Delete(o)
 	if ready {
 		return "exists", nil
 	}
@@ -498,50 +517,49 @@ func (s *Store) finalize(w http.ResponseWriter, r *http.Request, dev string) err
 		return e
 	}
 	seen := map[objectfmt.Ref]bool{}
-	var loadErr error
-	load := func(o objectfmt.Ref) ([]byte, error) {
+	authorize := func(o objectfmt.Ref) error {
 		if err := r.Context().Err(); err != nil {
-			return nil, err
+			return err
 		}
 		if !authorized[o] && !seen[o] {
 			var ok bool
 			err := s.db.QueryRowContext(r.Context(), "SELECT EXISTS(SELECT 1 FROM offers WHERE upload=? AND kind=? AND digest=? AND ready=2) OR EXISTS("+reusableRefSQL+")", a.id, o.Kind, o.Digest, a.unit, o.Kind, o.Digest).Scan(&ok)
 			if err != nil {
-				loadErr = err
-				return nil, err
+				return err
 			}
 			if !ok {
-				loadErr = &problem{409, "OBJECTS_MISSING", "required object not confirmed", "upload_missing", []objectfmt.Ref{o}}
-				return nil, loadErr
+				return &problem{409, "OBJECTS_MISSING", "required object not confirmed", "upload_missing", []objectfmt.Ref{o}}
 			}
 		}
-		// VerifyTree/VerifyFile validate each ref and hash the supplied bytes
-		// before decoding or accepting them. Store.read would hash them twice.
-		b, err := os.ReadFile(s.path(o))
-		if err != nil {
-			loadErr = err
+		seen[o] = true
+		return nil
+	}
+	load := func(o objectfmt.Ref) ([]byte, error) {
+		if err := authorize(o); err != nil {
 			return nil, err
 		}
-		seen[o] = true
-		return b, nil
+		return s.readForAudit(o)
 	}
+	verifyFile := func(id string) error { return s.verifyPublishedFile(id, load, authorize) }
 	d := a.draft
-	e = objectfmt.VerifyTree(d.Root, load)
+	e = objectfmt.VerifyTreeFiles(d.Root, load, verifyFile)
 	if e == nil {
 		for _, att := range d.Attachments {
-			if e = objectfmt.VerifyFile(att.FileDigest, load); e != nil {
+			if e = verifyFile(att.FileDigest); e != nil {
 				break
 			}
 		}
 	}
-	if loadErr != nil {
-		return loadErr
+	var damaged *objectfmt.IntegrityError
+	if errors.As(e, &damaged) {
+		s.damagedObjects.Store(damaged.Ref, true)
+		return &problem{409, "OBJECTS_MISSING", "stored object needs repair", "upload_missing", []objectfmt.Ref{damaged.Ref}}
 	}
-	if errors.Is(e, objectfmt.ErrObjectIntegrity) {
-		return errors.New("corrupt object on disk")
+	if errors.Is(e, objectfmt.ErrInvalid) {
+		return invalid(fmt.Sprintf("invalid snapshot closure: %v", e))
 	}
 	if e != nil {
-		return invalid(fmt.Sprintf("invalid snapshot closure: %v", e))
+		return e
 	}
 	tx, e := s.db.BeginTx(r.Context(), nil)
 	if e != nil {

@@ -38,6 +38,23 @@ var errProjectRemoving = errors.New("此项目正在清理，请稍后重试")
 // Filenames are stable even when a unit is removed and later re-imported.
 // Never unlink an advisory lock: another process may already have its inode open.
 func (s *Store) projectLock(unit string, exclusive bool) (*os.File, error) {
+	f, err := s.rawProjectLock(unit, exclusive)
+	if err != nil {
+		return nil, err
+	}
+	var pending bool
+	err = s.db.QueryRow("SELECT EXISTS(SELECT 1 FROM receive_journal WHERE unit=?)", unit).Scan(&pending)
+	if err != nil || pending {
+		f.Close()
+		if err != nil {
+			return nil, err
+		}
+		return nil, errors.New("此项目有未完成的原目录接收，请在项目中继续或结束接收")
+	}
+	return f, nil
+}
+
+func (s *Store) rawProjectLock(unit string, exclusive bool) (*os.File, error) {
 	if err := validID(unit); err != nil {
 		return nil, err
 	}

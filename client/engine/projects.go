@@ -74,9 +74,10 @@ func (r *Remote) Projects(ctx context.Context, scope string) (Page, error) {
 type checkoutRecord struct {
 	ContentDigest string `json:"contentDigest,omitempty"`
 	Receipt
-	Parent   *string `json:"parentSnapshotId"`
-	Label    string  `json:"label"`
-	Captured string  `json:"capturedAt"`
+	Parent      *string `json:"parentSnapshotId"`
+	MergeParent *string `json:"mergeParentSnapshotId,omitempty"`
+	Label       string  `json:"label"`
+	Captured    string  `json:"capturedAt"`
 }
 type queryer interface {
 	QueryContext(context.Context, string, ...any) (*sql.Rows, error)

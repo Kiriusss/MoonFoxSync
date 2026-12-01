@@ -58,7 +58,7 @@ extension ReadingRoom {
                 TextField("搜索项目",text:$projectSearch).textFieldStyle(.plain)
                 Spacer()
                 if model.checkingProjects { ProgressView().controlSize(.small) }
-                Button("刷新状态") { model.refreshProjects(remoteGit:true) }.buttonStyle(DeskAction()).disabled(model.checkingProjects)
+                Button("刷新状态") { model.refreshProjects(remoteGit:true, forceGit:true) }.buttonStyle(DeskAction()).disabled(model.checkingProjects)
                 Button("导入项目目录…") { importing=true }.buttonStyle(DeskAction(primary:true)).disabled(!model.connection.paired)
             }.padding(10).deskCard()
             if !model.projectWarning.isEmpty { Text(model.projectWarning).font(.caption).foregroundStyle(DeskColor.muted) }
@@ -141,7 +141,14 @@ extension ReadingRoom {
     func checkoutSheet(_ p: DesktopProject) -> some View {
         VStack(alignment:.leading,spacing:14) {
             Text("接收「" + p.name + "」").font(.title3.bold())
-            Text("将 NAS 主线版本恢复到一个新目录，并将本机绑定切换到新目录。原目录、其中的未提交修改和 .git 都会保留。新的工作树包含快照内容。")
+            ReceiveIntoProject(unit:p.unitId) { receipt in
+                checkoutProject=nil
+                model.run {
+                    try await model.refresh()
+                    model.message=receipt
+                }
+            }
+            Text("也可恢复到一个新目录并切换绑定。新的工作树包含快照内容。")
                 .font(.callout).fixedSize(horizontal:false,vertical:true)
             HStack {
                 Spacer()
@@ -157,5 +164,65 @@ extension ReadingRoom {
                 }.keyboardShortcut(.defaultAction)
             }
         }.padding(22).frame(width:430)
+    }
+}
+
+
+private struct ReceiveIntoProject: View {
+    struct Plan: Decodable {
+        struct Item: Decodable { let path, action: String }
+        let changes: [Item]
+        let conflicts: [String]
+        let token, base, head: String
+        let pending: Bool
+        let backup: String?
+    }
+    let unit:String
+    let finished:(String)->Void
+    @State private var plan:Plan?
+    @State private var busy=false
+    @State private var error=""
+    @State private var confirmEnd=false
+    var body: some View {
+        VStack(alignment:.leading, spacing:8) {
+            Button("预览接收到原目录…") { perform(nil) }
+            if let p=plan {
+                if p.base==p.head { Text("本机已接收当前主线").font(.caption) }
+                else {
+                    Text(p.pending ? "原目录接收尚未完成" : "文件变化 \(p.changes.count) · 冲突 \(p.conflicts.count)")
+                    ScrollView {
+                        LazyVStack(alignment:.leading) {
+                            ForEach(p.conflicts,id:\.self){ Text($0).foregroundStyle(.orange) }
+                            ForEach(p.changes,id:\.path){ item in Text(item.action+" · "+item.path) }
+                        }.frame(maxWidth:.infinity,alignment:.leading)
+                    }.font(.caption).textSelection(.enabled).frame(maxHeight:150)
+                    HStack {
+                        Button(p.pending ? "继续接收" : "确认接收到原目录") { perform("--apply") }
+                            .disabled(!p.conflicts.isEmpty || p.token.isEmpty)
+                        if p.pending { Button("结束接收…") { confirmEnd=true } }
+                    }
+                }
+            }
+            if !error.isEmpty { Text(error).font(.caption).foregroundStyle(.orange).textSelection(.enabled) }
+        }.disabled(busy)
+        .alert("结束未完成的接收？",isPresented:$confirmEnd) {
+            Button("取消",role:.cancel) {}
+            Button("结束并保留当前文件") { perform("--end") }
+        } message: { Text("已接收的文件将作为本机修改保留，本机基线仍指向上次接收的版本。") }
+    }
+    private func perform(_ operation:String?) {
+        guard !busy else{return};busy=true
+        Task { @MainActor in
+            defer {busy=false}
+            do {
+                var args=["project","receive",unit]
+                if let operation,let plan {args += [operation,plan.token]}
+                let result=try await CLI.call(args)
+                let p=try JSONDecoder().decode(Plan.self,from:result)
+                error=""
+                if operation==nil {plan=p}
+                else {finished((operation=="--end" ? "已结束接收" : "已接收到原目录")+" · 原件备存于 "+(p.backup ?? ""))}
+            } catch {self.error=error.localizedDescription;plan=nil}
+        }
     }
 }

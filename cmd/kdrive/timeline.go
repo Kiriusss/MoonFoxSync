@@ -22,6 +22,7 @@ func timeline(ctx context.Context, s *engine.Store, args []string) (any, error) 
 	head := f.String("head", "", "")
 	switch op {
 	case "policy", "preview-policy":
+		token := f.String("plan-token", "", "保存策略预览凭据")
 		mode := f.String("mode", "", "")
 		val := f.Int("value", 0, "")
 		if e := parse(f, args[2:]); e != nil {
@@ -31,7 +32,7 @@ func timeline(ctx context.Context, s *engine.Store, args []string) (any, error) 
 		if op == "preview-policy" {
 			return r.PreviewPolicy(ctx, unit, p)
 		}
-		return r.SetHistoryPolicy(ctx, unit, p, *head)
+		return r.SetReviewedHistoryPolicy(ctx, unit, p, *head, *token)
 	case "delete", "restore", "preview-delete":
 		snap := f.String("snapshot", "", "")
 		if op == "preview-delete" {

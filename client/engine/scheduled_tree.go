@@ -37,8 +37,22 @@ func (s *Store) unchangedCapture(ctx context.Context, binding Binding, old Snaps
 	}
 	same, err := objectfmt.SameTreeContents(ctx, base, root, binding.Profile == "project", loadPrevious, s.readSpoolBytes)
 	if missingBaseline && errors.Is(err, os.ErrNotExist) {
-		// A remote checkout need not have the historical tree in its local spool.
-		return false, nil
+		// An in-place receive has the server's verified fingerprint but may
+		// have no tree pages for that remote revision in the local spool.
+		var expected string
+		err := s.db.QueryRowContext(ctx, "SELECT expected FROM project_proofs WHERE unit=? AND base=? AND expected=observed", binding.Unit, old.ID).Scan(&expected)
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		actual, err := objectfmt.ContentFingerprint(ctx, root, s.readSpoolBytes, make(map[string]string))
+		if err != nil || actual != expected {
+			return false, err
+		}
+		_, err = s.db.ExecContext(ctx, "INSERT OR REPLACE INTO checkout_base VALUES(?,?,?)", binding.Unit, old.ID, root)
+		return true, err
 	}
 	return same, err
 }

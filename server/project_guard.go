@@ -4,7 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
-	"errors"
+
 	"kirius.local/kiriusdrive/internal/objectfmt"
 )
 
@@ -15,37 +15,7 @@ func (s *Store) contentFingerprint(ctx context.Context, root string) (string, er
 	return s.contentFingerprintMemo(ctx, root, map[string]string{})
 }
 func (s *Store) contentFingerprintMemo(ctx context.Context, root string, memo map[string]string) (string, error) {
-	var walk func(string, int) (string, error)
-	walk = func(tree string, depth int) (string, error) {
-		if e := ctx.Err(); e != nil {
-			return "", e
-		}
-		if id, ok := memo[tree]; ok {
-			return id, nil
-		}
-		if depth > 512 {
-			return "", errors.New("project directory depth exceeds limit")
-		}
-		entries, e := objectfmt.ReadDir(tree, s.read)
-		if e != nil {
-			return "", e
-		}
-		for i := range entries {
-			entries[i].MtimeNS = 0
-			if entries[i].Kind == "directory" {
-				entries[i].Digest, e = walk(entries[i].Digest, depth+1)
-				if e != nil {
-					return "", e
-				}
-			}
-		}
-		id, e := objectfmt.BuildDir(entries, func(objectfmt.Ref, []byte) error { return nil })
-		if e == nil {
-			memo[tree] = id
-		}
-		return id, e
-	}
-	return walk(root, 0)
+	return objectfmt.ContentFingerprint(ctx, root, s.readForFormat, memo)
 }
 
 // For a shared project, a foreign head alone is insufficient evidence of a

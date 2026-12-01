@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 
@@ -99,7 +100,7 @@ func TestDeleteLocalFilesLeavesNASAndUnbackedFiles(t *testing.T) {
 		t.Fatal(r, err)
 	}
 	mu.Lock()
-	if len(calls) != 1 || calls[0] != "GET /v1/units/"+f.unit+"/snapshots/"+before.ID {
+	if len(calls) != 2 || calls[0] != "GET /v1/units/"+f.unit+"/snapshots/"+before.ID || calls[1] != "PUT /v1/units/"+f.unit+"/holds/"+localArchiveHoldID(f.unit, before.ID, link.Device) {
 		t.Errorf("unexpected NAS requests: %v", calls)
 	}
 	mu.Unlock()
@@ -318,5 +319,173 @@ func TestDeleteLocalFilesReadOnlyFolderPreservesPreviousPause(t *testing.T) {
 		if err != nil || latest.LocalFilesDeleted != alreadyPaused {
 			t.Fatal(latest, err)
 		}
+	}
+}
+
+func TestDeleteLocalFilesPinsBeforeUnlinkAndRechecksContent(t *testing.T) {
+	ctx := t.Context()
+	nasDir := t.TempDir()
+	f := setupWithNASDir(t, nasDir)
+	b, err := f.s.binding(ctx, f.unit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	makeFile(t, f.source, "a", "first")
+	makeFile(t, f.source, "z", "second")
+	snap := publishedWorkspaceCapture(t, f)
+	digest := objectfmt.Digest([]byte("second"))
+	block := filepath.Join(nasDir, "objects", "chunk", digest[:2], digest)
+	if err := os.WriteFile(block, []byte("broken"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Remove the test client's redundant copy while retaining its original
+	// source. The NAS block cannot be healed from the verified object spool.
+	localBlock := f.s.objectPath(objectfmt.Ref{Kind: "chunk", Digest: digest})
+	if err = os.Remove(localBlock); err != nil {
+		t.Fatal(err)
+	}
+
+	result, err := f.s.DeleteLocalFiles(ctx, f.unit, b.Path)
+	if err == nil || !strings.Contains(err.Error(), "读回") || result.Removed != 0 || result.Paused {
+		t.Fatalf("bad archive accepted: result=%+v error=%v", result, err)
+	}
+	for _, name := range []string{"a", "z"} {
+		if _, err := os.Lstat(filepath.Join(f.source, name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(block, []byte("second"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	r, err := f.s.Remote(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var device string
+	if err = f.s.db.QueryRow("SELECT device FROM account").Scan(&device); err != nil {
+		t.Fatal(err)
+	}
+	hold := localArchiveHoldID(f.unit, snap.ID, device)
+	// Simulate a crash after NAS commit, before the Mac observes the reply.
+	if err = r.verifyAndPin(ctx, f.unit, snap.ID, "", device, hold); err != nil {
+		t.Fatal(err)
+	}
+	// Old active pin alone is insufficient after new media damage.
+	if err = os.WriteFile(block, []byte("broken"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	result, err = f.s.DeleteLocalFiles(ctx, f.unit, b.Path)
+	if err == nil || result.Removed != 0 {
+		t.Fatal(result, err)
+	}
+	// Make a trusted local repair copy available. Deletion must heal NAS,
+	// successfully revalidate the whole tree, and only then remove originals.
+	if err = os.WriteFile(localBlock, []byte("second"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	result, err = f.s.DeleteLocalFiles(ctx, f.unit, b.Path)
+	if err != nil || result.Removed != 2 || !result.Paused {
+		t.Fatal(result, err)
+	}
+	dst := filepath.Join(t.TempDir(), "new-checkout")
+	if _, err = f.s.CheckoutProject(ctx, f.unit, dst); err != nil {
+		t.Fatal(err)
+	}
+	makeFile(t, dst, "z", "next")
+	head := publishedWorkspaceCapture(t, f)
+	preview, err := r.PreviewDelete(ctx, f.unit, snap.ID, head.ID)
+	if err != nil || preview.Protected == "" || head.ID == snap.ID {
+		t.Fatal(preview, err)
+	}
+	var pinned struct {
+		Snapshot string `json:"snapshotId"`
+		State    string
+		Path     string
+	}
+	if err = r.call(ctx, "GET", "/units/"+f.unit+"/holds/"+hold, nil, nil, &pinned); err != nil || pinned.Snapshot != snap.ID || pinned.State != "active" || pinned.Path != "" {
+		t.Fatal(pinned, err)
+	}
+}
+
+func TestDeleteLocalFilesKeepsUnarchivedMetadata(t *testing.T) {
+	f := setup(t)
+	ctx := t.Context()
+	b, err := f.s.binding(ctx, f.unit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"ordinary", "tagged", "readonly", "custom", "acl", "hard"} {
+		makeFile(t, f.source, name, "unchanged")
+	}
+	full := func(n string) string { return filepath.Join(f.source, n) }
+	if err := os.Chmod(full("ordinary"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(full("readonly"), 0444); err != nil {
+		t.Fatal(err)
+	}
+	if err := unix.Setxattr(full("tagged"), "com.apple.metadata:_kMDItemUserTags", []byte("user tag"), 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := unix.Setxattr(full("custom"), "org.example.research", []byte("serial"), 0); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command("/bin/chmod", "+a", "everyone allow read", full("acl")).CombinedOutput(); err != nil {
+		t.Fatal(string(out), err)
+	}
+	if err := os.Link(full("hard"), full("alias")); err != nil {
+		t.Fatal(err)
+	}
+	publishedWorkspaceCapture(t, f)
+	result, err := f.s.DeleteLocalFiles(ctx, f.unit, b.Path)
+	if err != nil || result.Removed != 1 || result.Skipped != 6 {
+		t.Fatal(result, err)
+	}
+	for _, name := range []string{"tagged", "readonly", "custom", "acl", "hard", "alias"} {
+		if _, err := os.Lstat(full(name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	details := strings.Join(result.Details, "\n")
+	for _, reason := range []string{"Finder 标签", "0444", "org.example.research", "ACL", "硬链接"} {
+		if !strings.Contains(details, reason) {
+			t.Errorf("missing %q in %v", reason, result.Details)
+		}
+	}
+}
+
+func TestDeleteLocalFilesRejectsUnmatchedHoldReceipt(t *testing.T) {
+	f := setup(t)
+	ctx := t.Context()
+	b, err := f.s.binding(ctx, f.unit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	makeFile(t, f.source, "sample", "saved")
+	publishedWorkspaceCapture(t, f)
+	upstream := f.nas.Handler()
+	// Simulate a stale response from a previous operation.
+	web := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "PUT" && strings.Contains(r.URL.Path, "/holds/") {
+			json.NewEncoder(w).Encode(map[string]string{
+				"holdId": filepath.Base(r.URL.Path), "unitId": f.unit, "snapshotId": newID(), "state": "active",
+			})
+			return
+		}
+		upstream.ServeHTTP(w, r)
+	}))
+	defer web.Close()
+	ca := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: web.Certificate().Raw})
+	if _, err = f.s.db.Exec("UPDATE account SET url=?,ca=?", web.URL, ca); err != nil {
+		t.Fatal(err)
+	}
+	result, err := f.s.DeleteLocalFiles(ctx, f.unit, b.Path)
+	if err == nil || result.Removed != 0 || result.Paused || len(result.PinnedSnapshots) != 0 {
+		t.Fatal(result, err)
+	}
+	got, err := os.ReadFile(filepath.Join(b.Path, "sample"))
+	if err != nil || string(got) != "saved" {
+		t.Fatal(string(got), err)
 	}
 }

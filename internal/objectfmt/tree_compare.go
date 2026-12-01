@@ -2,6 +2,7 @@ package objectfmt
 
 import (
 	"context"
+	"errors"
 	"slices"
 )
 
@@ -49,4 +50,40 @@ func SameTreeContents(ctx context.Context, previous, current string, skipFinder 
 		}
 	}
 	return true, nil
+}
+
+// ContentFingerprint returns the canonical project digest without machine-local
+// timestamps. Only directory metadata is read. A memo may be shared across roots.
+func ContentFingerprint(ctx context.Context, root string, load Load, memo map[string]string) (string, error) {
+	var walk func(string, int) (string, error)
+	walk = func(tree string, depth int) (string, error) {
+		if e := ctx.Err(); e != nil {
+			return "", e
+		}
+		if id, ok := memo[tree]; ok {
+			return id, nil
+		}
+		if depth > 512 {
+			return "", errors.New("project directory depth exceeds limit")
+		}
+		entries, e := ReadDir(tree, load)
+		if e != nil {
+			return "", e
+		}
+		for i := range entries {
+			entries[i].MtimeNS = 0
+			if entries[i].Kind == "directory" {
+				entries[i].Digest, e = walk(entries[i].Digest, depth+1)
+				if e != nil {
+					return "", e
+				}
+			}
+		}
+		id, e := BuildDir(entries, func(Ref, []byte) error { return nil })
+		if e == nil {
+			memo[tree] = id
+		}
+		return id, e
+	}
+	return walk(root, 0)
 }

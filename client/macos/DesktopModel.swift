@@ -93,6 +93,7 @@ final class LibraryModel: ObservableObject {
     @Published var checkingProjects = false
     private var projectRefreshRequested = false
     private var gitRefreshRequested = false
+    private var forcedGitRefreshRequested = false
     @Published var connection = LocalConnection(paired: false)
     @Published var reachable = false
     @Published var selected: String?
@@ -146,25 +147,29 @@ final class LibraryModel: ObservableObject {
             if uploaded, connection.paired { try? await refreshLibraries() }
         }
     }
-    func refreshProjects(remoteGit: Bool = false) {
+    func refreshProjects(remoteGit: Bool = false, forceGit: Bool = false) {
         if checkingProjects {
             projectRefreshRequested = true
             gitRefreshRequested = gitRefreshRequested || remoteGit
+            forcedGitRefreshRequested = forcedGitRefreshRequested || forceGit
             return
         }
         checkingProjects = true
         Task {
             var fetch = remoteGit
+            var force = forceGit
             repeat {
                 projectRefreshRequested = false
                 gitRefreshRequested = false
+                forcedGitRefreshRequested = false
                 do {
-                    let args = ["project", "status"] + (fetch ? ["--refresh-git"] : [])
+                    let args = ["project", "status"] + (force ? ["--fresh-git"] : (fetch ? ["--refresh-git"] : []))
                     let report = try JSONDecoder().decode(DesktopProjectReport.self, from: await CLI.call(args))
                     projects = report.items
                     projectWarning = report.warning ?? ""
                 } catch { projectWarning = error.localizedDescription }
                 fetch = gitRefreshRequested
+                force = forcedGitRefreshRequested
             } while projectRefreshRequested
             checkingProjects = false
         }

@@ -15,16 +15,21 @@ type MergeConflict struct {
 	BothPath    string `json:"bothPath"`
 	TextAllowed bool   `json:"textAllowed"`
 }
+type PortableRename struct {
+	From string `json:"from"`
+	To   string `json:"to"`
+}
 type MergePlan struct {
-	BaseHidden       bool            `json:"baseHidden,omitempty"`
-	BaseAmbiguous    bool            `json:"baseAmbiguous,omitempty"`
-	UnitID           string          `json:"unitId"`
-	MainHead         string          `json:"mainHead"`
-	BranchSnapshotID string          `json:"branchSnapshotId"`
-	BaseSnapshotID   string          `json:"baseSnapshotId"`
-	AlreadyMerged    bool            `json:"alreadyMerged"`
-	Conflicts        []MergeConflict `json:"conflicts"`
-	AutoPaths        []string        `json:"autoPaths"`
+	Renames          []PortableRename `json:"portableRenames,omitempty"`
+	BaseHidden       bool             `json:"baseHidden,omitempty"`
+	BaseAmbiguous    bool             `json:"baseAmbiguous,omitempty"`
+	UnitID           string           `json:"unitId"`
+	MainHead         string           `json:"mainHead"`
+	BranchSnapshotID string           `json:"branchSnapshotId"`
+	BaseSnapshotID   string           `json:"baseSnapshotId"`
+	AlreadyMerged    bool             `json:"alreadyMerged"`
+	Conflicts        []MergeConflict  `json:"conflicts"`
+	AutoPaths        []string         `json:"autoPaths"`
 }
 
 func (r *Remote) MergePlan(ctx context.Context, unit, branch string) (MergePlan, error) {

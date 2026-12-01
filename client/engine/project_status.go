@@ -50,37 +50,59 @@ func captureTime(id string) time.Time {
 }
 
 func (s *Store) ProjectStates(ctx context.Context, refreshGit bool) (ProjectReport, error) {
+	return s.projectStates(ctx, refreshGit, false)
+}
+
+// FreshProjectStates performs an explicit lightweight upstream query even when
+// the background refresh interval has not elapsed.
+func (s *Store) FreshProjectStates(ctx context.Context) (ProjectReport, error) {
+	return s.projectStates(ctx, true, true)
+}
+func (s *Store) projectStates(ctx context.Context, refreshGit, force bool) (ProjectReport, error) {
 	result := ProjectReport{Items: []*ProjectState{}}
 	bindings, err := s.Bindings(ctx)
-	if err != nil {
-		return result, err
-	}
-	snaps, err := s.Queue(ctx)
 	if err != nil {
 		return result, err
 	}
 	projects := map[string]*ProjectState{}
 	paused := map[string]bool{}
 	for _, b := range bindings {
-		if b.Profile != "project" {
+		if b.Profile != "project" && b.Profile != "file" {
 			continue
 		}
 		paused[b.Unit] = b.LocalFilesDeleted
-		projects[b.Unit] = &ProjectState{generation: b.generation, Unit: b.Unit, Name: filepath.Base(b.Path), Path: b.Path, Base: b.Base, ProtectHead: b.ProtectHead, Kind: "project", NAS: "unknown"}
+		projects[b.Unit] = &ProjectState{generation: b.generation, Unit: b.Unit, Name: filepath.Base(b.Path), Path: b.Path, Base: b.Base, ProtectHead: b.ProtectHead, Kind: b.Profile, NAS: "unknown"}
 	}
-	byID := map[string]Snapshot{}
-	firstQueued := map[string]Snapshot{}
-	for _, snap := range snaps {
-		if p := projects[snap.Unit]; p != nil {
-			if snap.State == "queued" {
-				p.Pending++
-				if _, exists := firstQueued[p.Unit]; !exists {
-					firstQueued[p.Unit] = snap
-				}
-			}
-			p.LastActivity = snap.Captured
-			byID[snap.ID] = snap
+	baseState := map[string]string{}
+	firstParent := map[string]*string{}
+	rows, err := s.db.QueryContext(ctx, `SELECT b.unit, COALESCE(base.state,''),
+		COALESCE((SELECT captured FROM snapshots WHERE unit=b.unit ORDER BY captured DESC,id DESC LIMIT 1),''),
+		(SELECT COUNT(*) FROM snapshots WHERE unit=b.unit AND state='queued'),
+		(SELECT parent FROM snapshots WHERE unit=b.unit AND state='queued' ORDER BY captured,id LIMIT 1)
+		FROM bindings b LEFT JOIN snapshots base ON base.id=b.base
+		WHERE b.path IS NOT NULL AND b.profile IN ('project','file')`)
+	if err != nil {
+		return result, err
+	}
+	for rows.Next() {
+		var unit, state, latest string
+		var pending int
+		var parent *string
+		if err := rows.Scan(&unit, &state, &latest, &pending, &parent); err != nil {
+			rows.Close()
+			return result, err
 		}
+		if p := projects[unit]; p != nil {
+			p.LastActivity = latest
+			p.Pending = pending
+			baseState[unit] = state
+			firstParent[unit] = parent
+		}
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		return result, err
 	}
 	local, err := s.LocalStatus(ctx)
 	if err != nil {
@@ -124,27 +146,23 @@ func (s *Store) ProjectStates(ctx context.Context, refreshGit bool) (ProjectRepo
 				}
 				p.Name = u.Name
 				p.Head = u.Head
-				var job Snapshot
-				if p.Base != nil {
-					job = byID[*p.Base]
-				}
 				switch {
 				case p.Path == "":
 					p.NAS = "server_only"
-				case job.State == "fork":
+				case baseState[p.Unit] == "fork":
 					p.NAS = "fork"
 				case p.ProtectHead:
 					p.NAS = "protected"
 				case p.Pending > 0:
 					p.NAS = "pending"
-					if !sameSnapshot(firstQueued[p.Unit].Parent, p.Head) {
+					if !sameSnapshot(firstParent[p.Unit], p.Head) {
 						p.NAS = "diverged"
 					}
 				case p.Head == nil:
 					p.NAS = "empty"
 				case !sameSnapshot(p.Base, p.Head):
 					p.NAS = "remote_ahead"
-				case job.ID == "":
+				case baseState[p.Unit] == "":
 					p.NAS = "baseline"
 				default:
 					p.NAS = "current"
@@ -189,12 +207,12 @@ func (s *Store) ProjectStates(ctx context.Context, refreshGit bool) (ProjectRepo
 		go func() {
 			defer workers.Done()
 			for p := range ch {
-				s.gitForReport(ctx, p, refreshGit)
+				s.gitForReport(ctx, p, refreshGit, force)
 			}
 		}()
 	}
 	for _, p := range result.Items {
-		if p.Path != "" && !paused[p.Unit] {
+		if p.Path != "" && p.Kind != "file" && !paused[p.Unit] {
 			ch <- p
 		}
 	}
@@ -210,7 +228,7 @@ func sameSnapshot(a, b *string) bool {
 	return *a == *b
 }
 
-func (s *Store) gitForReport(ctx context.Context, p *ProjectState, fetch bool) {
+func (s *Store) gitForReport(ctx context.Context, p *ProjectState, fetch, force bool) {
 	if _, err := os.Lstat(filepath.Join(p.Path, ".git")); err != nil {
 		if !os.IsNotExist(err) {
 			p.GitError = err.Error()
@@ -234,7 +252,7 @@ func (s *Store) gitForReport(ctx context.Context, p *ProjectState, fetch bool) {
 			cacheOK = true
 		}
 	}
-	if cacheOK && (!fetch || time.Since(time.Unix(checked, 0)) < 15*time.Minute) {
+	if cacheOK && !force && (!fetch || time.Since(time.Unix(checked, 0)) < 15*time.Minute) {
 		return
 	}
 	limit, cancel := context.WithTimeout(ctx, 12*time.Second)

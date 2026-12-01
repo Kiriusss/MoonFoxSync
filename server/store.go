@@ -78,17 +78,20 @@ PRAGMA user_version=2;
 `
 
 type Store struct {
-	archiveSlots    chan struct{}
-	archiveUse      sync.RWMutex
-	objectUse       sync.RWMutex
-	durableDirs     sync.Map // synced object-kind and shard directories, bounded by 3 * 257
-	batchDiskSlots  chan struct{}
-	db              *sql.DB
-	dir             string
-	marker          string
-	externalSlots   chan struct{}
-	retentionCancel context.CancelFunc
-	retentionDone   chan struct{}
+	directoryIndexes directoryCache
+	publishedBodies  publishedProofs
+	damagedObjects   sync.Map // verified failures only; rediscovered on a later verification after restart
+	archiveSlots     chan struct{}
+	archiveUse       sync.RWMutex
+	objectUse        sync.RWMutex
+	durableDirs      sync.Map // synced object-kind and shard directories, bounded by 3 * 257
+	batchDiskSlots   chan struct{}
+	db               *sql.DB
+	dir              string
+	marker           string
+	externalSlots    chan struct{}
+	retentionCancel  context.CancelFunc
+	retentionDone    chan struct{}
 }
 
 func sqlite(dir string, create bool) (*sql.DB, error) {

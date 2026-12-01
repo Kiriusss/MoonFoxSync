@@ -92,7 +92,7 @@ func (s *Store) reassociateWithPolicy(ctx context.Context, oldUnit, targetUnit, 
 		return result, errors.New("目标主线已变化，请刷新并确认当前版本")
 	}
 	old, e := s.binding(ctx, oldUnit)
-	if e != nil || old.Profile != "project" || old.Path != full {
+	if e != nil || (old.Profile != "project" && old.Profile != "file") || old.Path != full {
 		return result, errors.New("该目录与明确指定的原项目绑定不符")
 	}
 	if old.LocalFilesDeleted {
@@ -112,7 +112,11 @@ func (s *Store) reassociateWithPolicy(ctx context.Context, oldUnit, targetUnit, 
 		return result, errors.New("目标项目已绑定另一个本机目录")
 	}
 	verifyMarker := func() error {
-		real, err := directoryMarkerAt(full)
+		st, err := os.Lstat(full)
+		if err != nil || old.Profile == "file" && !st.Mode().IsRegular() || old.Profile == "project" && !st.IsDir() {
+			return errors.New("原来源类型发生变化")
+		}
+		real, err := directoryMarkerAt(boundDirectory(full, old.Profile))
 		if err != nil || real != marker {
 			return errors.New("本机工作区目录已被替换或卸载")
 		}
@@ -129,15 +133,18 @@ func (s *Store) reassociateWithPolicy(ctx context.Context, oldUnit, targetUnit, 
 	if requested != nil {
 		targetPolicy = *requested
 	}
-	info, gitErr := os.Lstat(filepath.Join(full, ".git"))
-	isGit := gitErr == nil && (info.IsDir() || info.Mode().IsRegular())
-	if gitErr != nil && !os.IsNotExist(gitErr) {
-		return result, gitErr
+	isGit := false
+	if old.Profile == "project" {
+		info, gitErr := os.Lstat(filepath.Join(full, ".git"))
+		isGit = gitErr == nil && (info.IsDir() || info.Mode().IsRegular())
+		if gitErr != nil && !os.IsNotExist(gitErr) {
+			return result, gitErr
+		}
+		if (gitErr == nil || previouslyGit) && !isGit {
+			return result, errors.New("原项目的 Git 工作区标记缺失或类型发生变化")
+		}
 	}
-	if (gitErr == nil && !isGit) || (previouslyGit && !isGit) {
-		return result, errors.New("原项目的 Git 工作区标记缺失或类型发生变化")
-	}
-	result = Binding{Unit: targetUnit, Path: full, Profile: "project", Base: head, generation: newID()}
+	result = Binding{Unit: targetUnit, Path: full, Profile: old.Profile, Base: head, generation: newID()}
 	var expected, observed string
 	if head != nil {
 		var record struct {
@@ -171,9 +178,9 @@ func (s *Store) reassociateWithPolicy(ctx context.Context, oldUnit, targetUnit, 
 	defer tx.Rollback()
 	// This first write obtains the SQLite writer lock. It also rejects a racing
 	// capture, another reassociation, and an A → B → A change during verification.
-	archived, e := tx.ExecContext(ctx, `UPDATE bindings SET path=NULL,generation=? WHERE unit=? AND path=? AND generation=? AND base IS ? AND profile='project'
+	archived, e := tx.ExecContext(ctx, `UPDATE bindings SET path=NULL,generation=? WHERE unit=? AND path=? AND generation=? AND base IS ? AND profile=?
  AND NOT EXISTS(SELECT 1 FROM snapshots WHERE unit IN (?,?) AND state='queued')
- AND NOT EXISTS(SELECT 1 FROM bindings WHERE unit=? AND path IS NOT NULL)`, newID(), oldUnit, full, old.generation, old.Base, oldUnit, targetUnit, targetUnit)
+ AND NOT EXISTS(SELECT 1 FROM bindings WHERE unit=? AND path IS NOT NULL)`, newID(), oldUnit, full, old.generation, old.Base, old.Profile, oldUnit, targetUnit, targetUnit)
 	if e != nil {
 		return result, e
 	}
@@ -194,7 +201,7 @@ func (s *Store) reassociateWithPolicy(ctx context.Context, oldUnit, targetUnit, 
 	if !ignored.equal(actual) {
 		return result, errors.New("忽略文件选择已变化，请刷新后重新确认")
 	}
-	if _, e = tx.ExecContext(ctx, `INSERT INTO bindings(unit,path,profile,base,generation) VALUES(?,?,'project',?,?) ON CONFLICT(unit) DO UPDATE SET path=excluded.path,profile=excluded.profile,base=excluded.base,generation=excluded.generation`, targetUnit, full, head, result.generation); e != nil {
+	if _, e = tx.ExecContext(ctx, `INSERT INTO bindings(unit,path,profile,base,generation) VALUES(?,?,?,?,?) ON CONFLICT(unit) DO UPDATE SET path=excluded.path,profile=excluded.profile,base=excluded.base,generation=excluded.generation`, targetUnit, full, old.Profile, head, result.generation); e != nil {
 		return result, e
 	}
 	if _, e = tx.ExecContext(ctx, "DELETE FROM git_status_cache WHERE unit=?", oldUnit); e != nil {

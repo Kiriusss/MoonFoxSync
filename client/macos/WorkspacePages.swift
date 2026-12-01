@@ -128,10 +128,20 @@ extension ReadingRoom {
         let picker = NSSavePanel()
         picker.nameFieldStringValue = lib.name + "-" + String(revision.id.suffix(6))
         picker.prompt = "恢复到新目录"
+        let skipLinks = NSButton(checkboxWithTitle: "跳过指向目录外的链接，并保存遗漏清单", target: nil, action: nil)
+        skipLinks.sizeToFit()
+        picker.accessoryView = skipLinks
         guard picker.runModal() == .OK, let dst = picker.url else { return }
+        let skip = skipLinks.state == .on
         model.run {
-            _ = try await CLI.call(["restore", lib.id, revision.id, "--to", dst.path])
+            var args = ["restore", lib.id, revision.id, "--to", dst.path]
+            if skip { args.append("--skip-external-links") }
+            let data = try await CLI.call(args)
+            let receipt = try JSONDecoder().decode(RestoreSummary.self, from:data)
             model.message = "已恢复到 " + dst.path
+            if let report=receipt.linkReport {
+                model.message += " · 已跳过 \(receipt.skippedLinks ?? 0) 个链接，清单：" + report
+            }
         }
     }
     var queuePage: some View {
@@ -325,4 +335,9 @@ extension ReadingRoom {
             try await model.refreshCache()
         }
     }
+}
+
+private struct RestoreSummary: Decodable {
+    let skippedLinks: Int?
+    let linkReport: String?
 }

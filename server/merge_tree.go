@@ -10,6 +10,7 @@ import (
 	"unicode/utf8"
 
 	"kirius.local/kiriusdrive/internal/objectfmt"
+	"kirius.local/kiriusdrive/internal/portable"
 )
 
 type mergeChoice struct {
@@ -25,16 +26,21 @@ type mergeConflict struct {
 	BothPath    string `json:"bothPath"`
 	TextAllowed bool   `json:"textAllowed"`
 }
+type portableRename struct {
+	From string `json:"from"`
+	To   string `json:"to"`
+}
 type mergePlan struct {
-	BaseHidden bool            `json:"baseHidden,omitempty"`
-	Ambiguous  bool            `json:"baseAmbiguous,omitempty"`
-	Unit       string          `json:"unitId"`
-	Main       string          `json:"mainHead"`
-	Branch     string          `json:"branchSnapshotId"`
-	Base       string          `json:"baseSnapshotId"`
-	Already    bool            `json:"alreadyMerged"`
-	Conflicts  []mergeConflict `json:"conflicts"`
-	Auto       []string        `json:"autoPaths"`
+	Renames    []portableRename `json:"portableRenames,omitempty"`
+	BaseHidden bool             `json:"baseHidden,omitempty"`
+	Ambiguous  bool             `json:"baseAmbiguous,omitempty"`
+	Unit       string           `json:"unitId"`
+	Main       string           `json:"mainHead"`
+	Branch     string           `json:"branchSnapshotId"`
+	Base       string           `json:"baseSnapshotId"`
+	Already    bool             `json:"alreadyMerged"`
+	Conflicts  []mergeConflict  `json:"conflicts"`
+	Auto       []string         `json:"autoPaths"`
 }
 type merger struct {
 	ctx        context.Context
@@ -154,7 +160,7 @@ func bothName(name, branch string, used map[string]bool) string {
 			cut -= n
 		}
 		candidate := stem[:cut] + suffix + ext
-		key := strings.ToLower(candidate)
+		key := portable.Key(candidate)
 		if !used[key] {
 			used[key] = true
 			return candidate
@@ -182,7 +188,7 @@ func (m *merger) directory(folder, baseID, mainID, branchID string, depth int) (
 	names := map[string]bool{}
 	for _, source := range []map[string]objectfmt.Entry{base, main, branch} {
 		for n := range source {
-			used[strings.ToLower(n)] = true
+			used[portable.Key(n)] = true
 			names[n] = true
 		}
 	}
@@ -220,6 +226,9 @@ func (m *merger) directory(folder, baseID, mainID, branchID string, depth int) (
 			winner = z
 			m.plan.Auto = append(m.plan.Auto, p)
 		case sameBranch && !m.plan.Ambiguous:
+			m.plan.Auto = append(m.plan.Auto, p)
+		case n == ".DS_Store" && (a.Kind == "file" || a.Kind == "") && (z.Kind == "file" || z.Kind == "") && (b.Kind == "file" || b.Kind == ""):
+			// Keep the main side (including a deletion) for Finder view metadata.
 			m.plan.Auto = append(m.plan.Auto, p)
 		case a.Kind == "directory" && z.Kind == "directory" && (b.Kind == "directory" || b.Kind == ""):
 			winner.Digest, e = m.directory(p, b.Digest, a.Digest, z.Digest, depth+1)
@@ -277,6 +286,23 @@ func (m *merger) directory(folder, baseID, mainID, branchID string, depth int) (
 		}
 		if winner.Kind != "" {
 			out = append(out, winner)
+		}
+	}
+	// Prefer the spelling already in main. A second independently added name
+	// must remain accessible on the Mac/Windows machines that receive this merge.
+	kept := map[string]string{}
+	for _, entry := range out {
+		key := portable.Key(entry.Name)
+		if _, exists := kept[key]; !exists || (main[kept[key]].Kind == "" && main[entry.Name].Kind != "") {
+			kept[key] = entry.Name
+		}
+	}
+	for i := range out {
+		entry := &out[i]
+		if kept[portable.Key(entry.Name)] != entry.Name {
+			old := entry.Name
+			entry.Name = bothName(old, m.plan.Branch, used)
+			m.plan.Renames = append(m.plan.Renames, portableRename{path.Join(folder, old), path.Join(folder, entry.Name)})
 		}
 	}
 	return objectfmt.BuildDir(out, m.put)

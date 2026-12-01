@@ -231,7 +231,7 @@ func (s *Store) rebuildPoint(ctx context.Context, tx *sql.Tx, unit string, p reb
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		b, err := s.read(o)
+		b, err := s.readForFormat(o)
 		if err == nil {
 			refs[o] = true
 		}
@@ -250,15 +250,8 @@ func (s *Store) rebuildPoint(ctx context.Context, tx *sql.Tx, unit string, p reb
 	if _, e := tx.ExecContext(ctx, "DELETE FROM refs WHERE unit=? AND snapshot=?", unit, p.Snapshot); e != nil {
 		return e
 	}
-	insert, e := tx.PrepareContext(ctx, "INSERT INTO refs(unit,snapshot,kind,digest) VALUES(?,?,?,?)")
-	if e != nil {
+	if e := writePublishRefs(ctx, tx, unit, p.Snapshot, refs); e != nil {
 		return e
-	}
-	defer insert.Close()
-	for ref := range refs {
-		if _, e = insert.ExecContext(ctx, unit, p.Snapshot, ref.Kind, ref.Digest); e != nil {
-			return e
-		}
 	}
 	return saveVisibleParents(ctx, tx, unit, p)
 }

@@ -4,7 +4,7 @@ import SwiftUI
 private struct LocalProject: Decodable {
     let path, name, kind, sourceKey, origin: String
 }
-private struct FoundProjects: Decodable { let items: [LocalProject]; let warnings: [String] }
+private struct FoundProjects: Decodable { let items: [LocalProject]; let remainder: [LocalProject]?; let warnings: [String] }
 private func encodedPaths(_ files: Set<String>) throws -> String {
     String(decoding: try JSONEncoder().encode(files.sorted()), as: UTF8.self)
 }
@@ -261,9 +261,9 @@ struct ImportProjects: View {
             do {
                 let raw = try await CLI.call(["project", "discover", "--path", dir.path])
                 let result = try JSONDecoder().decode(FoundProjects.self, from: raw)
-                rows = result.items.map(initialRow); selectedPath = rows.first?.id
+                rows = (result.items + (result.remainder ?? [])).map(initialRow); selectedPath = rows.first?.id
                 warnings = result.warnings; parent = dir.path
-                notice = rows.isEmpty ? "此目录下未发现可导入的项目。" : ""
+                notice = rows.isEmpty ? "此目录下未发现可导入的项目。" : ((result.remainder?.isEmpty ?? true) ? "" : "已勾选分项目之外的散文件和普通目录，可逐项调整。")
             } catch { notice = error.localizedDescription }
         }
     }

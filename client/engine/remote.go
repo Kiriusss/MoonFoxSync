@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/zalando/go-keyring"
+	"kirius.local/kiriusdrive/internal/objectfmt"
 )
 
 type Remote struct {
@@ -247,6 +248,7 @@ func (s *Store) Pair(ctx context.Context, address, name, code string, ca []byte)
 type APIError struct {
 	HTTP                  int `json:"-"`
 	Code, Message, Action string
+	Missing               []objectfmt.Ref `json:"missing,omitempty"`
 }
 
 func (e *APIError) Error() string {

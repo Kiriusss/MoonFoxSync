@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"math"
 	"net/http"
-	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -114,15 +113,18 @@ func (s *Store) lookup(unit, snap, p string) (objectfmt.Entry, error) {
 		if found.Kind != "directory" {
 			return found, absent()
 		}
-		members, e := objectfmt.ReadDir(found.Digest, s.read)
-		if e != nil {
-			return found, e
+		index, err := s.directory(found.Digest)
+		if err != nil {
+			return found, err
 		}
-		i := sort.Search(len(members), func(i int) bool { return members[i].Name >= name })
-		if i == len(members) || members[i].Name != name {
+		member, ok, err := index.Lookup(name, s.readForFormat)
+		if err != nil {
+			return found, err
+		}
+		if !ok {
 			return found, absent()
 		}
-		found = members[i]
+		found = member
 	}
 	return found, nil
 }
@@ -157,21 +159,19 @@ func (s *Store) entries(w http.ResponseWriter, r *http.Request, dev string) erro
 	if e != nil {
 		return e
 	}
-	children, e := objectfmt.ReadDir(entry.Digest, s.read)
+	index, e := s.directory(entry.Digest)
 	if e != nil {
 		return e
 	}
-	if foldersFirst {
-		sort.SliceStable(children, func(i, j int) bool {
-			return children[i].Kind == "directory" && children[j].Kind != "directory"
-		})
-	}
-	if start > len(children) {
+	if start > index.Len() {
 		return bad("invalid page offset")
 	}
-	last := min(start+lim, len(children))
+	children, e := index.Page(start, lim, foldersFirst, s.readForFormat)
+	if e != nil {
+		return e
+	}
 	out := []fields{}
-	for _, c := range children[start:last] {
+	for _, c := range children {
 		path := c.Name
 		if p != "" {
 			path = p + "/" + path
@@ -182,7 +182,7 @@ func (s *Store) entries(w http.ResponseWriter, r *http.Request, dev string) erro
 		}
 		switch c.Kind {
 		case "file":
-			fi, e := objectfmt.ReadFile(c.Digest, s.read)
+			fi, e := objectfmt.ReadFile(c.Digest, s.readForFormat)
 			if e != nil {
 				return e
 			}
@@ -194,7 +194,7 @@ func (s *Store) entries(w http.ResponseWriter, r *http.Request, dev string) erro
 		}
 		out = append(out, v)
 	}
-	return reply(w, 200, fields{"snapshotId": snap, "items": out, "nextCursor": next(scope, start, lim, len(children)-start)})
+	return reply(w, 200, fields{"snapshotId": snap, "items": out, "nextCursor": next(scope, start, lim, index.Len()-start)})
 }
 func parseRange(raw string, total int64) (int64, int64, bool) {
 	if raw == "" {
@@ -239,7 +239,7 @@ func parseRange(raw string, total int64) (int64, int64, bool) {
 	return off, stop - off + 1, true
 }
 func (s *Store) serveFile(w http.ResponseWriter, r *http.Request, digest string) error {
-	f, e := objectfmt.ReadFile(digest, s.read)
+	f, e := objectfmt.ReadFile(digest, s.readForFormat)
 	if e != nil {
 		return e
 	}
@@ -266,7 +266,10 @@ func (s *Store) serveFile(w http.ResponseWriter, r *http.Request, digest string)
 	if r.Method == "HEAD" {
 		return nil
 	}
-	if e = objectfmt.WriteRange(f, off, n, w, s.read); e != nil {
+	// As with ZIP, a stalled client must eventually release the GC read fence.
+	output := &archiveOutput{ResponseWriter: w}
+	defer http.NewResponseController(w).SetWriteDeadline(time.Time{})
+	if e = objectfmt.WriteRange(f, off, n, output, s.readForFormat); e != nil {
 		panic(http.ErrAbortHandler)
 	}
 	return nil
@@ -284,6 +287,8 @@ func (s *Store) content(w http.ResponseWriter, r *http.Request, dev string) erro
 		}
 		return s.externalContent(w, r, r.URL.Query().Get("path"), x)
 	}
+	s.archiveUse.RLock()
+	defer s.archiveUse.RUnlock()
 	entry, e := s.lookup(u, r.URL.Query().Get("snapshotId"), r.URL.Query().Get("path"))
 	if e != nil {
 		return e
@@ -298,6 +303,8 @@ func (s *Store) attachment(w http.ResponseWriter, r *http.Request, dev string) e
 	if e := s.access(u, dev, true); e != nil {
 		return e
 	}
+	s.archiveUse.RLock()
+	defer s.archiveUse.RUnlock()
 	var b []byte
 	if e := s.db.QueryRow("SELECT record FROM visible_snapshots WHERE unit=? AND id=?", u, r.PathValue("snapshotId")).Scan(&b); e != nil {
 		return e
@@ -322,14 +329,20 @@ func (s *Store) object(w http.ResponseWriter, r *http.Request, dev string) error
 	if !goodRef(o) {
 		return bad("invalid object ref")
 	}
-	var ok bool
-	if e := s.db.QueryRow("SELECT EXISTS(SELECT 1 FROM visible_refs WHERE unit=? AND snapshot=? AND kind=? AND digest=?)", u, r.PathValue("snapshotId"), o.Kind, o.Digest).Scan(&ok); e != nil {
-		return e
-	}
-	if !ok {
-		return absent()
-	}
-	b, e := s.read(o)
+	b, e := func() ([]byte, error) {
+		// Keep authorization and the disk read on the same side of a
+		// concurrent GC. The independent response buffer needs no lock.
+		s.archiveUse.RLock()
+		defer s.archiveUse.RUnlock()
+		var ok bool
+		if err := s.db.QueryRow("SELECT EXISTS(SELECT 1 FROM visible_refs WHERE unit=? AND snapshot=? AND kind=? AND digest=?)", u, r.PathValue("snapshotId"), o.Kind, o.Digest).Scan(&ok); err != nil {
+			return nil, err
+		}
+		if !ok {
+			return nil, absent()
+		}
+		return s.read(o)
+	}()
 	if e != nil {
 		return e
 	}
@@ -356,14 +369,20 @@ func (s *Store) hold(w http.ResponseWriter, r *http.Request, dev string) error {
 		if e != nil {
 			return e
 		}
+		load := func(ref objectfmt.Ref) ([]byte, error) {
+			if err := r.Context().Err(); err != nil {
+				return nil, err
+			}
+			return s.readForAudit(ref)
+		}
 		switch entry.Kind {
 		case "directory":
-			e = objectfmt.VerifyTree(entry.Digest, s.read)
+			e = objectfmt.VerifyTree(entry.Digest, load)
 		case "file":
-			e = objectfmt.VerifyFile(entry.Digest, s.read)
+			e = objectfmt.VerifyFile(entry.Digest, load)
 		}
 		if e != nil {
-			return e
+			return s.damagedProblem(e)
 		}
 		if b.Path == "" {
 			var raw []byte
@@ -375,8 +394,8 @@ func (s *Store) hold(w http.ResponseWriter, r *http.Request, dev string) error {
 				return e
 			}
 			for _, attached := range stored.Attachments {
-				if e = objectfmt.VerifyFile(attached.FileDigest, s.read); e != nil {
-					return e
+				if e = objectfmt.VerifyFile(attached.FileDigest, load); e != nil {
+					return s.damagedProblem(e)
 				}
 			}
 		}

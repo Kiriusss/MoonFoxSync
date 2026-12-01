@@ -17,7 +17,7 @@ import (
 	"time"
 )
 
-const Version = "0.4.12"
+const Version = "0.5.0"
 
 func Run(args []string, out io.Writer) error {
 	usage := "梦枢天罗 · 心狐同步 NAS 服务端\nkdrive-server init|serve|unit add|unit grant|unit allow-delete|unit disallow-delete|timeline collapse-redundant|pair issue|device revoke --config <file>\n"

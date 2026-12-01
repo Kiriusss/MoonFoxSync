@@ -91,7 +91,14 @@ func (s *Store) applyPolicy(ctx context.Context, tx *sql.Tx, unit string, now ti
 	if err != nil || len(removed) == 0 {
 		return err
 	}
-	if _, err = s.rebuildHistory(ctx, tx, unit, removed); err != nil {
+	return s.hidePolicyPoints(ctx, tx, unit, now, removed)
+}
+
+func (s *Store) hidePolicyPoints(ctx context.Context, tx *sql.Tx, unit string, now time.Time, removed []string) error {
+	if len(removed) == 0 {
+		return nil
+	}
+	if _, err := s.rebuildHistory(ctx, tx, unit, removed); err != nil {
 		return err
 	}
 	stmt, err := tx.PrepareContext(ctx, "INSERT INTO snapshot_tombstones VALUES(?,?,?,'policy')")
@@ -127,6 +134,7 @@ func (s *Store) historyPolicy(w http.ResponseWriter, r *http.Request, dev string
 		Mode         string  `json:"mode"`
 		Value        *int    `json:"value"`
 		ExpectedHead *string `json:"expectedHead,omitempty"`
+		PlanToken    *string `json:"planToken,omitempty"`
 	}
 	var policy historyPolicy
 	if write {
@@ -164,17 +172,54 @@ func (s *Store) historyPolicy(w http.ResponseWriter, r *http.Request, dev string
 		return reply(w, 200, p)
 	}
 	now := time.Now().UTC()
-	if r.Method == http.MethodPost {
-		var removed, protected int
-		if err = tx.QueryRowContext(ctx, retentionRows+"SELECT coalesce(sum(remove),0),coalesce(sum(protected),0) FROM decision", policyArgs(unit, policy, now)...).Scan(&removed, &protected); err != nil {
+	// Evaluate the first prune once under the same write transaction that commits it.
+	prior, err := getPolicy(ctx, tx, unit)
+	if err != nil {
+		return err
+	}
+	rows, err := tx.QueryContext(ctx, retentionRows+"SELECT id,protected,remove FROM decision ORDER BY id", policyArgs(unit, policy, now)...)
+	if err != nil {
+		return err
+	}
+	removed := []string{}
+	protected := 0
+	for rows.Next() {
+		var id string
+		var keep, drop bool
+		if err := rows.Scan(&id, &keep, &drop); err != nil {
+			rows.Close()
 			return err
 		}
-		return reply(w, 200, fields{"mode": policy.Mode, "value": policy.Value, "removeCount": removed, "protectedCount": protected, "head": head})
+		if drop {
+			removed = append(removed, id)
+		}
+		if keep {
+			protected++
+		}
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		return err
+	}
+	raw, err := json.Marshal([]any{"retention-v1", unit, head, prior, policy, removed, protected})
+	if err != nil {
+		return err
+	}
+	token := hash(raw)
+	if r.Method == http.MethodPost {
+		return reply(w, 200, fields{"mode": policy.Mode, "value": policy.Value, "removeCount": len(removed), "protectedCount": protected, "head": head, "planToken": token})
+	}
+	if input.PlanToken != nil && *input.PlanToken != token {
+		if prior == policy && len(removed) == 0 {
+			return reply(w, 200, policy)
+		}
+		return conflict("受保护版本或清理范围已变化，请重新预览历史保存策略")
 	}
 	if _, err = tx.ExecContext(ctx, "INSERT INTO history_policies VALUES(?,?,?) ON CONFLICT(unit) DO UPDATE SET mode=excluded.mode,value=excluded.value", unit, policy.Mode, policy.Value); err != nil {
 		return err
 	}
-	if err = s.applyPolicy(ctx, tx, unit, now); err != nil {
+	if err = s.hidePolicyPoints(ctx, tx, unit, now, removed); err != nil {
 		return err
 	}
 	if err = tx.Commit(); err != nil {

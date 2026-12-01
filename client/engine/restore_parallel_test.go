@@ -145,6 +145,9 @@ func TestRestoreRejectsIndirectlyEscapingLink(t *testing.T) {
 	if err := os.Symlink(".", filepath.Join(f.source, "alias")); err != nil {
 		t.Skip(err)
 	}
+	if err := os.WriteFile(filepath.Join(f.source, "ordinary.txt"), []byte("restorable"), 0600); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.Symlink("alias/../escape", filepath.Join(f.source, "unsafe")); err != nil {
 		t.Fatal(err)
 	}
@@ -167,4 +170,31 @@ func TestRestoreRejectsIndirectlyEscapingLink(t *testing.T) {
 	if _, err = os.Stat(dst); !os.IsNotExist(err) {
 		t.Fatal(err)
 	}
+	if err := os.Symlink(filepath.Join(t.TempDir(), "target"), filepath.Join(f.source, "absolute")); err != nil {
+		t.Fatal(err)
+	}
+	snap, err = f.s.Snapshot(ctx, f.unit, "absolute and indirect links")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = f.s.Sync(ctx, f.unit, snap.ID); err != nil {
+		t.Fatal(err)
+	}
+	report, err := r.RestoreWithLinkPolicy(ctx, f.unit, snap.ID, "", dst, true)
+	if err != nil || report.SkippedLinks != 2 {
+		t.Fatal(report, err)
+	}
+	if data, e := os.ReadFile(filepath.Join(dst, "ordinary.txt")); e != nil || string(data) != "restorable" {
+		t.Fatal(string(data), e)
+	}
+	for _, name := range []string{"unsafe", "absolute"} {
+		if _, e := os.Lstat(filepath.Join(dst, name)); !os.IsNotExist(e) {
+			t.Fatal(name, e)
+		}
+	}
+	raw, err := os.ReadFile(report.LinkReport)
+	if err != nil || !bytes.Contains(raw, []byte("alias/../escape")) || !bytes.Contains(raw, []byte("absolute")) {
+		t.Fatal(string(raw), err)
+	}
+
 }

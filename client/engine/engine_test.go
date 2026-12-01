@@ -22,9 +22,13 @@ type fixture struct {
 
 func setup(t *testing.T) fixture {
 	t.Helper()
+	return setupWithNASDir(t, t.TempDir())
+}
+
+func setupWithNASDir(t *testing.T, nasDir string) fixture {
+	t.Helper()
 	keyring.MockInit()
 	t.Setenv("KDRIVE_TOKEN_FILE", "")
-	nasDir := t.TempDir()
 	if e := server.Init(nasDir); e != nil {
 		t.Fatal(e)
 	}

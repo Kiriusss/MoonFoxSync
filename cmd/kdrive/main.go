@@ -17,6 +17,7 @@ import (
 
 const help = `心狐同步 · kdrive
   pair --server <https://nas:7443> [--ca ca.pem] [--code-file path]
+  project receive <资料库ID> [--apply 预览凭据 | --end 预览凭据]
   project discover|ignored|git --path <dir> [--fetch / --min-bytes N]
   project list <共享空间ID>
   project git-sync --path <dir> [--apply --expected-head <SHA> --expected-upstream <SHA> --plan-token <令牌>]
@@ -24,7 +25,7 @@ const help = `心狐同步 · kdrive
   library delete-plan|forget-plan <资料库ID> | library reset-plan
   library delete <资料库ID> --name <原名> --token <令牌> | library forget <资料库ID> --token <令牌> | library reset --token <令牌>
   project import <共享空间ID> --path <dir> (--existing <目标项目ID> | --new --request <UUID> | --key <共享标识>) [--base <已核对版本>] [--include <Git忽略的相对路径>]
-  project status [--refresh-git]
+  project status [--refresh-git | --fresh-git]
   project checkout <资料库ID> --to <新目录>
   project includes <资料库ID> [--set --include <相对路径>]
   project merge-plan <项目ID> --branch <分叉版本>
@@ -53,7 +54,7 @@ const help = `心狐同步 · kdrive
   history <unitId>
   ls <unitId> [--snapshot <snapshotId>] [--path relative]
   get <unitId> --path <relative-file> --to <new-file>
-  restore <unitId> <snapshotId> --to <new-directory> [--path relative]
+  restore <unitId> <snapshotId> --to <new-directory> [--path relative] [--skip-external-links]
 
 --json 为默认输出格式。KDRIVE_HOME 可指定独立设备状态目录。
 配对码从标准输入或 --code-file 读取。设备凭据默认存入系统凭据库。`
@@ -298,12 +299,13 @@ func run(ctx context.Context, args []string) (any, error) {
 				return nil, errors.New(help)
 			}
 			f := flags("restore")
+			skipExternal := f.Bool("skip-external-links", false, "跳过越界链接并在目标目录保存清单")
 			to := f.String("to", "", "")
 			member := f.String("path", "", "")
 			if e = parse(f, args[3:]); e != nil {
 				return nil, e
 			}
-			return r.Restore(ctx, args[1], args[2], *member, *to)
+			return r.RestoreWithLinkPolicy(ctx, args[1], args[2], *member, *to, *skipExternal)
 		}
 	}
 	return nil, errors.New(help)

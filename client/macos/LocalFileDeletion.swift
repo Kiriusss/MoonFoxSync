@@ -9,7 +9,7 @@ struct LocalFilesTarget: Identifiable {
 
 private struct LocalFileDeletionResult: Decodable {
     let removed, skipped: Int
-    let details: [String]?
+    let details, pinnedSnapshots: [String]?
     let paused: Bool
 }
 
@@ -31,6 +31,15 @@ struct LocalFileDeletionSheet: View {
             }
             if let result {
                 Text("已删除 \(result.removed) 个本机文件，跳过 \(result.skipped) 项。")
+                if let pins = result.pinnedSnapshots, !pins.isEmpty {
+                    DisclosureGroup("已在 NAS 固定的版本（\(pins.count)）") {
+                        ScrollView {
+                            Text(pins.joined(separator: "\n"))
+                                .font(.caption.monospaced()).textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }.frame(maxHeight: 80)
+                    }
+                }
                 if let details = result.details, !details.isEmpty {
                     DisclosureGroup("查看详情") {
                         ScrollView {
@@ -40,14 +49,14 @@ struct LocalFileDeletionSheet: View {
                     }
                 }
             } else {
-                Text("删除与 NAS 备份一致的本机文件，并暂停此项目的本机同步。未备份或已修改的文件会留在原处，NAS 上的文件和历史版本会保留。")
+                Text("NAS 将读回备份并固定版本，然后删除已备份的本机文件并暂停同步。已修改的文件，以及带 Finder 标签、硬链接或特殊权限的原件会保留。")
                 if target.isGit {
                     Text("已备份的 Git 工作树文件也会删除，.git 目录会保留。").foregroundStyle(.secondary)
                 }
                 if applying {
                     HStack {
                         ProgressView().controlSize(.small)
-                        Text("正在核对 NAS 备份并处理本机文件…")
+                        Text("正在验证 NAS 归档并处理本机文件…")
                     }
                 }
             }

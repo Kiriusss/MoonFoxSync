@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"crypto/tls"
+	"database/sql"
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
@@ -13,10 +14,6 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"os/exec"
-	"path/filepath"
-	"runtime"
-	"strings"
 	"sync"
 	"time"
 
@@ -68,59 +65,7 @@ func physicalRoute(ctx context.Context, name string, ip net.IP) (*net.Interface,
 	if local == nil {
 		return nil, nil, ErrWaiting
 	}
-	switch runtime.GOOS {
-	case "darwin":
-		if !strings.HasPrefix(iface.Name, "en") {
-			return nil, nil, ErrWaiting
-		}
-		raw, e := exec.CommandContext(ctx, "/sbin/route", "-n", "get", ip.String()).Output()
-		if e != nil {
-			return nil, nil, ErrWaiting
-		}
-		matched := false
-		for _, line := range strings.Split(string(raw), "\n") {
-			kv := strings.SplitN(strings.TrimSpace(line), ":", 2)
-			if len(kv) == 2 {
-				if kv[0] == "interface" {
-					matched = strings.TrimSpace(kv[1]) == name
-				}
-				if kv[0] == "flags" && strings.Contains(kv[1], "GATEWAY") {
-					return nil, nil, ErrWaiting
-				}
-			}
-		}
-		if !matched {
-			return nil, nil, ErrWaiting
-		}
-	case "linux":
-		if _, e := os.Stat(filepath.Join("/sys/class/net", name, "device")); e != nil {
-			return nil, nil, ErrWaiting
-		}
-		raw, e := exec.CommandContext(ctx, "ip", "-4", "route", "get", ip.String()).Output()
-		if e != nil {
-			return nil, nil, ErrWaiting
-		}
-		fields := strings.Fields(string(raw))
-		matched := false
-		for i, f := range fields {
-			if f == "via" {
-				return nil, nil, ErrWaiting
-			}
-			if f == "dev" && i+1 < len(fields) && fields[i+1] == name {
-				matched = true
-			}
-		}
-		if !matched {
-			return nil, nil, ErrWaiting
-		}
-	case "windows":
-		// Both substitutions are parsed numeric values, never user-supplied shell strings.
-		script := fmt.Sprintf("$ErrorActionPreference='Stop'; $r=Find-NetRoute -RemoteIPAddress '%s' | Where-Object { $_.CimClass.CimClassName -eq 'MSFT_NetRoute' }; $a=Get-NetAdapter -InterfaceIndex %d; if ($r.InterfaceIndex -eq %d -and $r.NextHop -eq '0.0.0.0' -and $a.HardwareInterface) { 'on-link' }", ip.String(), iface.Index, iface.Index)
-		raw, e := exec.CommandContext(ctx, "powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script).Output()
-		if e != nil || strings.TrimSpace(string(raw)) != "on-link" {
-			return nil, nil, ErrWaiting
-		}
-	default:
+	if !directRoute(ctx, iface, ip) {
 		return nil, nil, ErrWaiting
 	}
 	return iface, local, nil
@@ -230,7 +175,7 @@ func (m *meter) RoundTrip(req *http.Request) (*http.Response, error) {
 	resp.Body = meteredBody{resp.Body, m}
 	return resp, nil
 }
-func (s *Store) estimate(ctx context.Context, v Snapshot) (int64, error) {
+func (s *Store) estimate(ctx context.Context, v Snapshot, codex bool) (int64, error) {
 	rows, e := s.db.QueryContext(ctx, `SELECT o.kind,o.digest,o.size FROM snapshot_objects o WHERE o.snapshot=? AND NOT EXISTS
  (SELECT 1 FROM snapshot_objects x JOIN snapshots p ON p.id=x.snapshot AND p.receipt IS NOT NULL
  WHERE x.snapshot=? AND x.kind=o.kind AND x.digest=o.digest)`, v.ID, v.Parent)
@@ -239,6 +184,7 @@ func (s *Store) estimate(ctx context.Context, v Snapshot) (int64, error) {
 	}
 	defer rows.Close()
 	// An upper bound includes two negotiation bodies and framing per object.
+	large := map[string]bool{}
 	estimate := int64(8 << 10)
 	for rows.Next() {
 		var k, d string
@@ -259,7 +205,10 @@ func (s *Store) estimate(ctx context.Context, v Snapshot) (int64, error) {
 				return 0, e
 			}
 			if string(hdr[:4]) == "KDF1" && binary.BigEndian.Uint64(hdr[4:]) > uint64(smallLimit) {
-				return 0, ErrWaiting
+				if !codex || v.Parent == nil {
+					return 0, ErrWaiting
+				}
+				large[d] = true
 			}
 		}
 		if size < 1<<20 {
@@ -272,7 +221,20 @@ func (s *Store) estimate(ctx context.Context, v Snapshot) (int64, error) {
 			return 0, ErrWaiting
 		}
 	}
-	return estimate, rows.Err()
+	if e = rows.Err(); e != nil {
+		return 0, e
+	}
+	if len(large) > 0 {
+		// Release the query before fetching its published parent, even on stores
+		// configured with a single database connection.
+		if e = rows.Close(); e != nil {
+			return 0, e
+		}
+		if e = s.verifyCodexAppends(ctx, v, large); e != nil {
+			return 0, e
+		}
+	}
+	return estimate, nil
 }
 func (s *Store) AutoSync(ctx context.Context, v Snapshot, p AutoPolicy) (*Receipt, error) {
 	activity, lockErr := s.projectActivity(v.Unit)
@@ -312,7 +274,7 @@ func (s *Store) AutoSync(ctx context.Context, v Snapshot, p AutoPolicy) (*Receip
 		p.AwaySmall = false
 	}
 	receipt, _, err := s.withUpload(ctx, v.Unit, v.ID, func(current Snapshot, request string) (*Receipt, error) {
-		return s.autoTransfer(ctx, current, request, p)
+		return s.autoTransfer(ctx, current, request, p, b.Profile == "codex")
 	})
 	if errors.Is(err, errUploadActive) {
 		return nil, ErrWaiting
@@ -322,7 +284,7 @@ func (s *Store) AutoSync(ctx context.Context, v Snapshot, p AutoPolicy) (*Receip
 	}
 	return receipt, err
 }
-func (s *Store) autoTransfer(ctx context.Context, v Snapshot, request string, p AutoPolicy) (*Receipt, error) {
+func (s *Store) autoTransfer(ctx context.Context, v Snapshot, request string, p AutoPolicy, codex bool) (*Receipt, error) {
 	if p.HomeURL != "" {
 		r, e := s.homeRemote(ctx, p)
 		if e == nil {
@@ -335,7 +297,7 @@ func (s *Store) autoTransfer(ctx context.Context, v Snapshot, request string, p 
 	if !p.AwaySmall {
 		return nil, ErrWaiting
 	}
-	estimate, e := s.estimate(ctx, v)
+	estimate, e := s.estimate(ctx, v, codex)
 	if e != nil {
 		return nil, e
 	}
@@ -345,20 +307,25 @@ func (s *Store) autoTransfer(ctx context.Context, v Snapshot, request string, p 
 	}
 	now := time.Now().Unix()
 	key := newID()
-	result, e := s.db.ExecContext(ctx, `INSERT INTO traffic(id,snapshot,at,charged)
- SELECT ?,?,?,? WHERE (SELECT COALESCE(SUM(charged),0) FROM traffic WHERE at>?) + ? <= ?
- AND (SELECT COALESCE(SUM(charged),0) FROM traffic WHERE snapshot=?) + ? <= ?`, key, v.ID, now, estimate, now-86400, estimate, dailyLimit, v.ID, estimate, smallLimit)
-	if e != nil {
-		return nil, e
-	}
-	n, e := result.RowsAffected()
-	if e != nil {
-		return nil, e
-	}
-	if n != 1 {
+	// A new task must fit in full. An interrupted one only needs the remaining
+	// missing bodies, and a committed one needs just its idempotent receipt.
+	// Reserve the remaining allowance atomically before asking the NAS.
+	var allowance int64
+	e = s.db.QueryRowContext(ctx, `WITH spent AS MATERIALIZED (
+ SELECT (SELECT COALESCE(SUM(charged),0) FROM traffic WHERE snapshot=?1) AS task,
+ (SELECT COALESCE(SUM(charged),0) FROM traffic WHERE at>?2) AS day
+ ), budget AS (
+ SELECT task,MIN(?3,?4-task,?5-day) AS amount FROM spent
+ ) INSERT INTO traffic(id,snapshot,at,charged)
+ SELECT ?6,?1,?7,amount FROM budget WHERE amount>0 AND (task>0 OR amount=?3)
+ RETURNING charged`, v.ID, now-86400, estimate, smallLimit, dailyLimit, key, now).Scan(&allowance)
+	if errors.Is(e, sql.ErrNoRows) {
 		return nil, ErrWaiting
 	}
-	m := &meter{next: r.client.Transport, limit: estimate}
+	if e != nil {
+		return nil, e
+	}
+	m := &meter{next: r.client.Transport, limit: allowance}
 	r.client.Transport = m
 	ack, err := s.sendSnapshot(ctx, r, v, request)
 	_, settleErr := s.db.ExecContext(context.Background(), "UPDATE traffic SET charged=? WHERE id=?", m.used, key)

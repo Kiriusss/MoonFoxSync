@@ -7,6 +7,7 @@ using System.Linq;
 using System.Runtime.InteropServices;
 using System.Security.Principal;
 using System.Text;
+using System.Web.Script.Serialization;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Forms;
@@ -111,6 +112,7 @@ internal sealed partial class WindowsShell : ApplicationContext
     RegisteredWaitHandle activation;
     SchedulePolicy policy = new SchedulePolicy();
     Process agent;
+    readonly SourceEvents sourceEvents = new SourceEvents();
     bool checking, automaticCheck, checkWhenIdle, quitting;
     ComputerPower power = PowerSchedule.Current();
     DateTime? lastBatteryCheck;
@@ -354,6 +356,8 @@ internal sealed partial class WindowsShell : ApplicationContext
         ComputerPower previous = power;
         power = PowerSchedule.Current();
         bool changed = power != previous;
+        if (changed && power != ComputerPower.External && policy.BatteryMinutes == 0)
+            sourceEvents.Dispose();
         DateTime now = DateTime.UtcNow;
         DateTime? planned = PowerSchedule.BatteryStart(power, policy.Enabled ? policy.BatteryMinutes : 0,
                                                        changed, lastBatteryCheck, now);
@@ -422,6 +426,7 @@ internal sealed partial class WindowsShell : ApplicationContext
     {
         var candidate = SchedulePolicy.Create(enabled, url, adapter, small, batteryMinutes);
         ResidentSettings.WritePolicy(candidate);
+        if (!candidate.Enabled || (power != ComputerPower.External && candidate.BatteryMinutes == 0)) sourceEvents.Dispose();
         bool changed = policy.Enabled != candidate.Enabled || policy.Small != candidate.Small ||
                        policy.Url != candidate.Url || policy.Adapter != candidate.Adapter ||
                        policy.BatteryMinutes != candidate.BatteryMinutes;
@@ -486,16 +491,14 @@ internal sealed partial class WindowsShell : ApplicationContext
             Notify();
     }
 
-    // Consume both pipes concurrently: large projects can emit many JSON receipts.
-    static async Task<string> Drain(StreamReader stream, bool keepTail)
+    // Keep a bounded tail of diagnostics while the watch report is drained on stdout.
+    static async Task<string> DrainError(StreamReader stream)
     {
         char[] buffer = new char[2048];
         var tail = new StringBuilder();
         int count;
         while ((count = await stream.ReadAsync(buffer, 0, buffer.Length).ConfigureAwait(false)) > 0)
         {
-            if (!keepTail)
-                continue;
             tail.Append(buffer, 0, count);
             if (tail.Length > 2048)
                 tail.Remove(0, tail.Length - 2048);
@@ -516,6 +519,8 @@ internal sealed partial class WindowsShell : ApplicationContext
         Notify();
         try
         {
+            var pass = sourceEvents.Begin(!automatic);
+            var json = new JavaScriptSerializer { MaxJsonLength = Int32.MaxValue };
             string exe = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "kdrive-agent.exe");
             var start =
                 new ProcessStartInfo(exe, String.Join(" ", policy.AgentArguments().Select(Bridge.Quote))) {
@@ -531,9 +536,18 @@ internal sealed partial class WindowsShell : ApplicationContext
             {
                 proc.Start();
                 agent = proc;
-                Task<string> stdout = Drain(proc.StandardOutput, false);
-                Task<string> stderr = Drain(proc.StandardError, true);
+                Task<string> stdout = proc.StandardOutput.ReadToEndAsync();
+                Task<string> stderr = DrainError(proc.StandardError);
+                byte[] input = Encoding.UTF8.GetBytes(json.Serialize(pass.Clean) + "\n");
+                try {
+                    await proc.StandardInput.BaseStream.WriteAsync(input, 0, input.Length);
+                    await proc.StandardInput.BaseStream.FlushAsync();
+                } catch (IOException) { proc.StandardInput.Close(); }
+                  catch (ObjectDisposedException) { }
                 await Task.WhenAll(stdout, stderr, Task.Run((Action)proc.WaitForExit));
+                if (!quitting && revision == policyRevision && policy.Enabled && proc.ExitCode == 0 &&
+                    (power == ComputerPower.External || policy.BatteryMinutes != 0) && !String.IsNullOrWhiteSpace(stdout.Result))
+                    sourceEvents.Complete(pass, json.Deserialize<WatchReport>(stdout.Result));
                 if (revision == policyRevision && proc.ExitCode != 0)
                     error = String.IsNullOrWhiteSpace(stderr.Result) ? "后台检查失败" : stderr.Result;
             }
@@ -601,6 +615,7 @@ internal sealed partial class WindowsShell : ApplicationContext
             quitting = true;
             if (activation != null)
                 activation.Unregister(null);
+            sourceEvents.Dispose();
             timer.Dispose();
             StopAgent();
             tray.Visible = false;

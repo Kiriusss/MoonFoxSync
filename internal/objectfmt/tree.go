@@ -116,11 +116,32 @@ func readEntry(d *decoder) (Entry, error) {
 // It does not follow child directory, file or link entries.
 func ReadDir(id string, load Load) ([]Entry, error) {
 	var out []Entry
-	err := readTreePage(id, load, -1, true, &out)
+	err := walkDirectory(id, load, func(_ string, entries []Entry) {
+		out = append(out, entries...)
+	})
 	return out, err
 }
 
-func readTreePage(id string, load Load, wantHeight int, rightmost bool, out *[]Entry) error {
+func walkDirectory(id string, load Load, leaf func(string, []Entry)) error {
+	count := 0
+	previous := ""
+	return readTreePage(id, load, -1, true, func(digest string, entries []Entry) error {
+		count += len(entries)
+		if count > maxEntries {
+			return invalid("directory entry limit exceeded")
+		}
+		if len(entries) > 0 {
+			if entries[0].Name <= previous {
+				return invalid("unordered directory entries")
+			}
+			previous = entries[len(entries)-1].Name
+		}
+		leaf(digest, entries)
+		return nil
+	})
+}
+
+func readTreePage(id string, load Load, wantHeight int, rightmost bool, leaf func(string, []Entry) error) error {
 	raw, err := get(Ref{"tree", id}, load)
 	if err != nil {
 		return err
@@ -133,19 +154,21 @@ func readTreePage(id string, load Load, wantHeight int, rightmost bool, out *[]E
 		if wantHeight > 0 || n > fanout || (!root && n == 0) || (!rightmost && n != fanout) {
 			return invalid("noncanonical tree leaf")
 		}
-		if len(*out)+n > maxEntries {
-			return invalid("directory entry limit exceeded")
-		}
+		entries := make([]Entry, 0, n)
 		for i := 0; i < n; i++ {
 			e, err := readEntry(&d)
 			if err != nil {
 				return err
 			}
-			if len(*out) > 0 && (*out)[len(*out)-1].Name >= e.Name {
+			if len(entries) > 0 && entries[len(entries)-1].Name >= e.Name {
 				return invalid("unordered directory entries")
 			}
-			*out = append(*out, e)
+			entries = append(entries, e)
 		}
+		if err := d.done(); err != nil {
+			return err
+		}
+		return leaf(id, entries)
 	case "KDTI":
 		height := int(d.u8())
 		n := int(d.u32())
@@ -157,7 +180,7 @@ func readTreePage(id string, load Load, wantHeight int, rightmost bool, out *[]E
 			return invalid("invalid tree index length")
 		}
 		for i := 0; i < n; i++ {
-			if err := readTreePage(d.hash(), load, height-1, rightmost && i == n-1, out); err != nil {
+			if err := readTreePage(d.hash(), load, height-1, rightmost && i == n-1, leaf); err != nil {
 				return err
 			}
 		}
@@ -175,6 +198,12 @@ type treeSize struct {
 // VerifyTree verifies the referenced graph and computes logical entry/depth
 // limits even for DAGs that repeatedly mount the same immutable subtree.
 func VerifyTree(id string, load Load) error {
+	return VerifyTreeFiles(id, load, func(file string) error { return VerifyFile(file, load) })
+}
+
+// VerifyTreeFiles keeps all canonical directory, depth and entry checks while
+// allowing a caller to verify file manifests and contents under its own policy.
+func VerifyTreeFiles(id string, load Load, verifyFile func(string) error) error {
 	verifiedDirs := map[string]treeSize{}
 	verifiedFiles := map[string]bool{}
 	var walk func(string, int) (treeSize, error)
@@ -198,7 +227,7 @@ func VerifyTree(id string, load Load) error {
 			switch entry.Kind {
 			case "file":
 				if !verifiedFiles[entry.Digest] {
-					if err := VerifyFile(entry.Digest, load); err != nil {
+					if err := verifyFile(entry.Digest); err != nil {
 						return sz, err
 					}
 					verifiedFiles[entry.Digest] = true

@@ -231,6 +231,11 @@ func (s *Store) requireWorkspaceHold(ctx context.Context, a WorkspaceFile) error
 	if e != nil {
 		return e
 	}
+	return r.verifyAndPin(ctx, a.Unit, a.Snapshot, a.Member, a.Device, a.Slot)
+}
+
+// The server reads the content before atomically pinning the specified snapshot.
+func (r *Remote) verifyAndPin(ctx context.Context, unit, snapshot, path, device, hold string) error {
 	var h struct {
 		Unit     string `json:"unitId"`
 		Snapshot string `json:"snapshotId"`
@@ -239,11 +244,11 @@ func (s *Store) requireWorkspaceHold(ctx context.Context, a WorkspaceFile) error
 		ID       string `json:"holdId"`
 		State    string `json:"state"`
 	}
-	e = r.call(ctx, "PUT", "/units/"+a.Unit+"/holds/"+a.Slot, nil, map[string]string{"snapshotId": a.Snapshot, "path": a.Member}, &h)
+	e := r.commitCall(ctx, "PUT", "/units/"+unit+"/holds/"+hold, map[string]string{"snapshotId": snapshot, "path": path}, &h)
 	if e != nil {
 		return e
 	}
-	if h.Unit != a.Unit || h.Snapshot != a.Snapshot || h.Path != a.Member || h.Device != a.Device || h.ID != a.Slot || h.State != "active" {
+	if h.Unit != unit || h.Snapshot != snapshot || h.Path != path || h.Device != device || h.ID != hold || h.State != "active" {
 		return errors.New("NAS 未确认保留当前文件版本")
 	}
 	return nil

@@ -63,6 +63,14 @@ jobs:
             if ($asset[0].digest -and $asset[0].digest -ne "sha256:$digest") { throw 'GitHub asset digest mismatch' }
             Write-Host "$($entry.Tag) $file SHA-256 $digest"
           }
+      - name: Verify native directory change notifications
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $compiler = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
+          $exe = Join-Path $env:RUNNER_TEMP 'SourceEventsCheck.exe'
+          & $compiler /nologo /target:exe "/out:$exe" client/windows/SourceEvents.cs tests/windows/SourceEventsCheck.cs
+          & $exe
       - name: Verify Windows Installer and the installed GUI
         run: |
           ./scripts/verify-windows-msi.ps1 -Candidate (Join-Path $env:RUNNER_TEMP 'candidate/MoonFoxSync-Windows-x64.msi') `

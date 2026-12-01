@@ -4,6 +4,7 @@ package engine
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -13,6 +14,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 
@@ -26,6 +28,7 @@ type localDeletion struct {
 	p            *workspacePlanner
 	remote       *Remote
 	roots        map[string]string
+	verified     map[string]bool
 	readSnapshot string
 	reserved     map[string]bool
 	out          LocalFileDeleteResult
@@ -81,7 +84,7 @@ func (s *Store) DeleteLocalFiles(ctx context.Context, unit, source string) (Loca
 	if err != nil {
 		return out, err
 	}
-	d := localDeletion{ctx: ctx, s: s, p: p, remote: r, roots: map[string]string{}, reserved: map[string]bool{}, out: out}
+	d := localDeletion{ctx: ctx, s: s, p: p, remote: r, roots: map[string]string{}, verified: map[string]bool{}, reserved: map[string]bool{}, out: out}
 	p.index.load = d.loadMetadata
 	// Cache the authenticated receipt for each referenced immutable snapshot,
 	// including older versions used by existing on-demand files. No data download.
@@ -300,23 +303,13 @@ func (d *localDeletion) reference(i deleteIntent) (WorkspaceFile, error) {
 	return a, nil
 }
 
-func checkResourceFork(f *os.File) error {
-	n, err := unix.Fgetxattr(int(f.Fd()), "com.apple.ResourceFork", nil)
-	if err != nil && !errors.Is(err, unix.ENOATTR) && !errors.Is(err, unix.ENOTSUP) {
-		return err
-	}
-	if n > 0 {
-		return errors.New("保留带有资源分叉的文件")
-	}
-	return nil
-}
 func verifyLocalData(parent *os.File, name string, a WorkspaceFile) (os.FileInfo, error) {
 	f, err := safeOpenAt(parent, name, unix.O_RDONLY|unix.O_NONBLOCK)
 	if err != nil {
 		return nil, err
 	}
 	defer f.Close()
-	if err = checkResourceFork(f); err != nil {
+	if err = checkDeleteMetadata(f); err != nil {
 		return nil, err
 	}
 	st, err := verifyWorkFile(f, a)
@@ -352,7 +345,7 @@ func (d *localDeletion) verify(parent *os.File, name string, a WorkspaceFile, in
 		meta, openErr := os.Open(d.s.metadataPath(a))
 		if openErr == nil {
 			defer meta.Close()
-			if e := checkResourceFork(meta); e != nil {
+			if e := checkDeleteMetadata(meta); e != nil {
 				return e
 			}
 		} else if !errors.Is(openErr, os.ErrNotExist) {
@@ -403,6 +396,9 @@ func (d *localDeletion) removeOne(path string, info os.FileInfo) error {
 	if err = d.verify(parent, name, a, i.Inode); err != nil {
 		d.out.skip(path, err)
 		return nil
+	}
+	if err = d.pinSnapshots(); err != nil {
+		return err
 	}
 	if !d.out.Paused {
 		if err = d.s.pauseLocalDeletion(d.ctx, p.binding); err != nil {
@@ -456,6 +452,74 @@ func (d *localDeletion) clearIntent(a WorkspaceFile, removed bool) error {
 	return nil
 }
 
+// Use a stable, device-specific protocol ID so a crash or lost response cannot
+// leak a second permanent hold for the same archive.
+func localArchiveHoldID(unit, snapshot, device string) string {
+	sum := sha256.Sum256([]byte("moonfox-local-archive/v1/" + unit + "/" + snapshot + "/" + device))
+	return "0" + strings.ToUpper(fmt.Sprintf("%x", sum[:13])[:25])
+}
+
+// Check every version represented in the source before unlinking its first
+// eligible file. Recheck on the next invocation, even if the pin already exists.
+func (d *localDeletion) pinSnapshots() error {
+	if len(d.verified) == len(d.roots) {
+		return nil
+	}
+	b := d.p.binding
+	for snapshot := range d.roots {
+		if d.verified[snapshot] {
+			continue
+		}
+		hold := localArchiveHoldID(b.Unit, snapshot, d.p.device)
+		if err := d.verifyArchive(snapshot, hold); err != nil {
+			return fmt.Errorf("NAS 未能读回并固定备份版本 %s，已停止删除：%w", snapshot, err)
+		}
+		d.verified[snapshot] = true
+		d.out.PinnedSnapshots = append(d.out.PinnedSnapshots, snapshot)
+	}
+	slices.Sort(d.out.PinnedSnapshots)
+	return nil
+}
+
+// A stale storage receipt can refer to an object damaged after publication.
+// Only upload bytes present in this device's manifest for this exact snapshot.
+func (d *localDeletion) verifyArchive(snapshot, hold string) error {
+	unit := d.p.binding.Unit
+	repaired := map[objectfmt.Ref]bool{}
+	const repairLimit = 8
+	for {
+		err := d.remote.verifyAndPin(d.ctx, unit, snapshot, "", d.p.device, hold)
+		var failure *APIError
+		if !errors.As(err, &failure) || failure.Code != "STORED_OBJECT_DAMAGED" || len(failure.Missing) == 0 {
+			return err
+		}
+		if len(failure.Missing) > repairLimit-len(repaired) {
+			return err
+		}
+		for _, ref := range failure.Missing {
+			if repaired[ref] || !validObjectName(ref.Kind, ref.Digest) {
+				return err
+			}
+			var size int64
+			if readErr := d.s.db.QueryRowContext(d.ctx, "SELECT size FROM snapshot_objects WHERE snapshot=? AND kind=? AND digest=?", snapshot, ref.Kind, ref.Digest).Scan(&size); readErr != nil {
+				return fmt.Errorf("%w；本机缺少该版本的数据块 %s", err, ref.Digest)
+			}
+			if size < 0 || size > objectfmt.ChunkSize {
+				return err
+			}
+			b, readErr := d.s.load(ref)
+			if readErr != nil || int64(len(b)) != size {
+				return fmt.Errorf("%w；本机没有可用的修复副本 %s", err, ref.Digest)
+			}
+			endpoint := "/units/" + unit + "/snapshots/" + snapshot + "/objects/" + ref.Digest
+			if putErr := d.remote.callBytes(d.ctx, "PUT", endpoint, url.Values{"kind": {ref.Kind}}, b, "application/octet-stream", nil, nil); putErr != nil {
+				return fmt.Errorf("向 NAS 补传 %s 失败：%w", ref.Digest, putErr)
+			}
+			repaired[ref] = true
+		}
+	}
+}
+
 func (d *localDeletion) recoverIntent() error {
 	var raw []byte
 	var gen string
@@ -496,6 +560,21 @@ func (d *localDeletion) recoverIntent() error {
 		return d.clearIntent(a, removed)
 	} else if err != nil {
 		return err
+	}
+	if err := d.pinSnapshots(); err != nil {
+		// An earlier process may have already moved the source aside. Restore
+		// its name if it is still free, keeping the journal on a collision.
+		staged, statErr := os.Lstat(filepath.Join(parent.Name(), i.Stage))
+		if statErr == nil && inodeKey(staged) == i.Inode {
+			fd := int(parent.Fd())
+			if move := unix.RenameatxNp(fd, i.Stage, fd, filepath.Base(a.Source), unix.RENAME_EXCL); move == nil {
+				if syncErr := parent.Sync(); syncErr != nil {
+					return errors.Join(err, syncErr)
+				}
+				return errors.Join(err, d.clearIntent(a, false))
+			}
+		}
+		return fmt.Errorf("%w；暂存原件保留在 %s", err, filepath.Join(parent.Name(), i.Stage))
 	}
 	return d.finishStaged(parent, i, a)
 }

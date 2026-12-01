@@ -43,6 +43,7 @@ internal sealed partial class MainWindow
         readonly string unit, title;
         readonly ListView grid = Grid("版本名称", "类型", "保存时间", "版本 ID");
         readonly CheckBox onlyForks = Check("只看分叉");
+        readonly CheckBox skipLinks = Check("恢复时跳过外部链接并保存清单");
         readonly TextBox parents = new TextBox { Dock = DockStyle.Fill,
                                                  ReadOnly = true,
                                                  BorderStyle = BorderStyle.FixedSingle,
@@ -96,6 +97,7 @@ internal sealed partial class MainWindow
             top.Controls.Add(refresh);
             top.Controls.Add(policy);
             top.Controls.Add(onlyForks);
+            top.Controls.Add(skipLinks);
             Row(body, top, 0);
             Row(body, GridCard(grid, note), -1);
             Row(body, parents, 50);
@@ -313,8 +315,13 @@ internal sealed partial class MainWindow
             {
                 if (picker.ShowDialog(this) != DialogResult.OK)
                     return;
-                await Bridge.Call(null, "restore", unit, row.Field("snapshotId"), "--to", picker.FileName);
+                var args = new List<string> { "restore", unit, row.Field("snapshotId"), "--to", picker.FileName };
+                if (skipLinks.Checked)
+                    args.Add("--skip-external-links");
+                var receipt = await Bridge.Call(null, args.ToArray());
                 note.Text = "已恢复到 " + picker.FileName;
+                if (receipt.Field("linkReport") != "")
+                    note.Text += " · 已跳过 " + receipt.Field("skippedLinks") + " 个链接，清单：" + receipt.Field("linkReport");
             }
         }
         async Task Merge()
@@ -579,7 +586,10 @@ internal sealed partial class MainWindow
             if (MessageBox.Show(this, prompt, "确认应用历史保存策略", MessageBoxButtons.YesNo,
                                 MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes)
                 return;
-            var args = new List<string> { "timeline", "policy", unit, "--mode", mode, "--value", n };
+            string token = preview.Field("planToken");
+            if (String.IsNullOrEmpty(token))
+                throw new InvalidOperationException("请更新梦枢天罗并重新预览保存策略。");
+            var args = new List<string> { "timeline", "policy", unit, "--mode", mode, "--value", n, "--plan-token", token };
             if (observed != "")
             {
                 args.Add("--head");

@@ -6,7 +6,9 @@ private struct PathConflict: Decodable, Identifiable {
     let textAllowed: Bool?
     var id: String { path }
 }
+private struct PortableRename: Decodable { let from, to: String }
 private struct BranchPlan: Decodable {
+    let portableRenames: [PortableRename]?
     let unitId, mainHead, branchSnapshotId: String
     let baseSnapshotId: String?
     let baseAmbiguous: Bool?
@@ -17,7 +19,7 @@ private struct BranchPlan: Decodable {
     var conflicts: [PathConflict] { conflictItems ?? [] }
     var autoPaths: [String] { automaticItems ?? [] }
     private enum CodingKeys: String, CodingKey {
-        case unitId, mainHead, branchSnapshotId, baseSnapshotId, baseAmbiguous, baseHidden, alreadyMerged
+        case portableRenames, unitId, mainHead, branchSnapshotId, baseSnapshotId, baseAmbiguous, baseHidden, alreadyMerged
         case conflictItems = "conflicts", automaticItems = "autoPaths"
     }
 }
@@ -87,6 +89,10 @@ struct MergeBranches: View {
                 if p.baseAmbiguous == true { Text("存在多个最近共同祖先。请逐项确认两份内容之间的差异。").font(.caption) }
                 if p.alreadyMerged { Label("此分叉已合并",systemImage:"checkmark.circle") }
                 else {
+                    if let names = p.portableRenames, !names.isEmpty {
+                        Text("为保留重名文件，将使用以下名称").font(.headline)
+                        ScrollView { Text(names.map { $0.from + " → " + $0.to }.joined(separator:"\n")).font(.caption.monospaced()).textSelection(.enabled) }.frame(maxHeight:75)
+                    }
                     if !p.autoPaths.isEmpty {
                         DisclosureGroup("自动合并（\(p.autoPaths.count)）") {
                             ScrollView { Text(p.autoPaths.joined(separator:"\n")).font(.caption.monospaced()).frame(maxWidth:.infinity,alignment:.leading).textSelection(.enabled) }.frame(maxHeight:75)

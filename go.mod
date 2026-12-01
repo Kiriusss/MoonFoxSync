@@ -5,6 +5,7 @@ go 1.27.0
 require (
 	github.com/zalando/go-keyring v0.2.6
 	golang.org/x/sys v0.49.0
+	golang.org/x/text v0.44.0
 	modernc.org/sqlite v1.63.0
 )
 

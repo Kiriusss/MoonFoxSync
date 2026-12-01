@@ -28,9 +28,9 @@ Mac 项目菜单里的「删除本机文件…」会核对 NAS 上已发布的�
 
 ## 平台与下载
 
-- **macOS**　Apple Silicon，macOS 14 及以上。打开 DMG，把应用拖入「应用程序」。支持菜单栏、登录自启、备份与恢复。[下载 Mac 版](https://github.com/Kiriusss/MoonFoxSync/releases/download/v0.4.12/MoonFoxSync-0.4.12-Mac-arm64.dmg)
-- **Windows**　Windows 10/11 x64，需 .NET Framework 4.8。提供中文安装向导。桌面端提供 WPF 同步概览、可折叠侧栏和可搜索的项目列表。另提供 ZIP，完整解压后运行「心狐同步.exe」。[下载 Windows 安装程序](https://github.com/Kiriusss/MoonFoxSync/releases/latest/download/MoonFoxSync-Windows-x64.msi) · [便携 ZIP](https://github.com/Kiriusss/MoonFoxSync/releases/download/v0.4.12/MoonFoxSync-0.4.12-Windows-x64.zip)
-- **NAS**　梦枢天罗服务端发行包面向 Linux amd64，内置网页控制台。已有 NAS 目录也可以登记为只读资料库。[下载 NAS 服务端](https://github.com/Kiriusss/MoonFoxSync/releases/download/v0.4.12/MoonFoxSync-Server-0.4.12-linux-amd64.tar.gz)
+- **macOS**　Apple Silicon，macOS 14 及以上。打开 DMG，把应用拖入「应用程序」。支持菜单栏、登录自启、备份与恢复。[下载 Mac 版](https://github.com/Kiriusss/MoonFoxSync/releases/download/v0.5.0/MoonFoxSync-0.5.0-Mac-arm64.dmg)
+- **Windows**　Windows 10/11 x64，需 .NET Framework 4.8。提供中文安装向导。桌面端提供 WPF 同步概览、可折叠侧栏和可搜索的项目列表。另提供 ZIP，完整解压后运行「心狐同步.exe」。[下载 Windows 安装程序](https://github.com/Kiriusss/MoonFoxSync/releases/latest/download/MoonFoxSync-Windows-x64.msi) · [便携 ZIP](https://github.com/Kiriusss/MoonFoxSync/releases/download/v0.5.0/MoonFoxSync-0.5.0-Windows-x64.zip)
+- **NAS**　梦枢天罗服务端发行包面向 Linux amd64，内置网页控制台。已有 NAS 目录也可以登记为只读资料库。[下载 NAS 服务端](https://github.com/Kiriusss/MoonFoxSync/releases/download/v0.5.0/MoonFoxSync-Server-0.5.0-linux-amd64.tar.gz)
 - **Android**　提供只读开发版 APK，可浏览授权目录和历史，读取选定文件。当前包使用调试签名。[下载 Android 阅读端](https://github.com/Kiriusss/MoonFoxSync/releases/download/v0.4.6/MoonFoxSync-Android-0.1.1.apk)
 - **鸿蒙**　在系统浏览器打开 NAS 的 `/reader/`，以只读权限浏览、读取或下载文件。原生 HAP 仍在规划中。[手机配对与阅读](快速开始.md#手机读取)
 
@@ -41,3 +41,7 @@ Mac 项目菜单里的「删除本机文件…」会核对 NAS 上已发布的�
 ## 开发
 
 NAS 服务与桌面同步核心使用 Go，Mac 与 Windows 各自提供原生桌面界面。在仓库根目录运行 `go test ./...` 可执行 Go 测试。存储格式、同步协议、恢复语义和各客户端的实现入口见[开发规格](docs/implementation/README.md)。
+
+## 许可证
+
+心狐同步的源码使用 [MIT 许可证](LICENSE)。

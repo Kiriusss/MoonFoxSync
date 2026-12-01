@@ -25,15 +25,23 @@ func TestPublishRechecksReusedObjectsAndIndexesOnlyReachableRefs(t *testing.T) {
 	if err := os.WriteFile(disk, []byte("bad bytes"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	f.request("POST", session+"/finalize", f.writer, nil, 500)
+	failure, _ := f.request("POST", session+"/finalize", f.writer, nil, 409)
+	var reported problem
+	if err := json.Unmarshal(failure, &reported); err != nil || reported.Code != "OBJECTS_MISSING" || len(reported.Missing) != 1 || reported.Missing[0] != chunk {
+		t.Fatalf("missing repair hint: %s", failure)
+	}
 	if err := os.Remove(disk); err != nil {
 		t.Fatal(err)
 	}
-	f.request("POST", session+"/finalize", f.writer, nil, 500)
+	f.request("POST", session+"/finalize", f.writer, nil, 409)
 	f.request("GET", f.path+"/snapshots/"+second, f.writer, nil, 404)
-	if err := os.WriteFile(disk, original, 0600); err != nil {
-		t.Fatal(err)
+	offer := fields{"objects": []fields{{"kind": chunk.Kind, "digest": chunk.Digest, "size": len(original)}}}
+	reply, _ := f.request("POST", session+"/missing", f.writer, offer, 200)
+	var missing struct{ Missing []objectfmt.Ref }
+	if err := json.Unmarshal(reply, &missing); err != nil || len(missing.Missing) != 1 || missing.Missing[0] != chunk {
+		t.Fatal(string(reply), err)
 	}
+	f.request("POST", session+"/batch", f.writer, fields{"items": []fields{{"kind": chunk.Kind, "digest": chunk.Digest, "data": original}}}, 200)
 	f.request("POST", session+"/finalize", f.writer, nil, 200)
 
 	// Neither unused parent refs nor an extra ready offer may be published.

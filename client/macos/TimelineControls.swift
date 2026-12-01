@@ -17,6 +17,7 @@ private struct RetentionRule: Decodable {
 private struct RetentionPreview: Decodable {
     let mode: String
     let value, removeCount, protectedCount: Int
+    let planToken: String?
 }
 private struct RestoreReceipt: Decodable { let snapshotId: String }
 private struct DeleteReceipt: Decodable { let deleted: Bool; let snapshotId: String; let rebuiltPoints: [RebuiltPoint]? }
@@ -252,8 +253,8 @@ struct TimelineControls: View {
             guard latest.head == head else { throw LocalError(message:"NAS 主线已变化，请重新读取并核对后提交。") }
             switch action.operation {
             case .policy:
-                guard let p = preview else { return }
-                var args = ["timeline","policy",lib,"--mode",p.mode,"--value",String(p.value)]
+                guard let p = preview, let token = p.planToken, !token.isEmpty else { throw LocalError(message:"请更新梦枢天罗并重新预览保存策略。") }
+                var args = ["timeline","policy",lib,"--mode",p.mode,"--value",String(p.value),"--plan-token",token]
                 if let head { args += ["--head",head] }
                 _ = try await CLI.call(args)
                 result = "已应用策略 · " + ruleText

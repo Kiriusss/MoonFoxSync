@@ -26,8 +26,9 @@ type ProjectCandidate struct {
 	Warning   string `json:"warning,omitempty"`
 }
 type Discovery struct {
-	Items    []ProjectCandidate `json:"items"`
-	Warnings []string           `json:"warnings"`
+	Items     []ProjectCandidate `json:"items"`
+	Warnings  []string           `json:"warnings"`
+	Remainder []ProjectCandidate `json:"remainder,omitempty"`
 }
 
 func sourceDirectory(dir string) (string, error) {
@@ -189,6 +190,19 @@ func projectKind(dir string) (string, error) {
 }
 func DescribeProject(ctx context.Context, dir string) (ProjectCandidate, error) {
 	var p ProjectCandidate
+	if dir != "" {
+		full, err := filepath.Abs(dir)
+		if err != nil {
+			return p, err
+		}
+		st, err := os.Lstat(full)
+		if err != nil {
+			return p, err
+		}
+		if st.Mode().IsRegular() {
+			return ProjectCandidate{Path: full, Name: filepath.Base(full), Kind: "file"}, ctx.Err()
+		}
+	}
 	dir, e := sourceDirectory(dir)
 	if e != nil {
 		return p, e
@@ -223,36 +237,37 @@ func ignoreScanDir(name string) bool {
 	return false
 }
 
-// A marked directory owns its descendants (including monorepo packages).
-// Unmarked immediate children that contain no projects remain selectable.
+// A marked directory owns its descendants. Where projects split a parent,
+// offer its uncovered ordinary files and sibling directories as disjoint
+// sources. No fallback parent can overlap a selected child.
 func DiscoverProjects(ctx context.Context, parent string) (Discovery, error) {
 	result := Discovery{Items: []ProjectCandidate{}, Warnings: []string{}}
-	parent, e := sourceDirectory(parent)
-	if e != nil {
-		return result, e
+	parent, err := sourceDirectory(parent)
+	if err != nil {
+		return result, err
 	}
 	budget := 4096
 	var scan func(string, int) (bool, error)
 	scan = func(dir string, depth int) (bool, error) {
-		if e := ctx.Err(); e != nil {
-			return false, e
+		if err := ctx.Err(); err != nil {
+			return false, err
 		}
 		if budget <= 0 {
 			return false, errors.New("超过 4096 个目录，请选择更小的父目录")
 		}
 		budget--
-		kind, e := projectKind(dir)
-		if e != nil {
-			return false, e
+		kind, err := projectKind(dir)
+		if err != nil {
+			return false, err
 		}
 		if kind == "bare" {
 			result.Warnings = append(result.Warnings, "已跳过裸 Git 仓库 "+dir)
 			return true, nil
 		}
 		if kind != "directory" {
-			p, e := DescribeProject(ctx, dir)
-			if e != nil {
-				return false, e
+			p, err := DescribeProject(ctx, dir)
+			if err != nil {
+				return false, err
 			}
 			result.Items = append(result.Items, p)
 			return true, nil
@@ -260,37 +275,64 @@ func DiscoverProjects(ctx context.Context, parent string) (Discovery, error) {
 		if depth == 3 {
 			return false, nil
 		}
-		entries, e := os.ReadDir(dir)
-		if e != nil {
-			return false, e
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			return false, err
 		}
+		var loose []ProjectCandidate
+		var skipped []string
 		found := false
 		for _, entry := range entries {
-			if !entry.IsDir() || ignoreScanDir(entry.Name()) {
+			child := filepath.Join(dir, entry.Name())
+			p := ProjectCandidate{Path: child, Name: entry.Name(), Kind: "directory"}
+			if !entry.IsDir() {
+				if entry.Type().IsRegular() {
+					p.Kind = "file"
+					loose = append(loose, p)
+				} else {
+					skipped = append(skipped, "不能独立绑定链接或特殊文件："+child)
+				}
 				continue
 			}
-			child := filepath.Join(dir, entry.Name())
-			yes, e := scan(child, depth+1)
-			if e != nil {
+			if ignoreScanDir(entry.Name()) {
+				// These directories are opaque to project discovery. Preserve the
+				// previous selection policy and explicitly report the boundary.
+				skipped = append(skipped, "未单独导入隐藏或构建目录："+child)
+				continue
+			}
+			yes, err := scan(child, depth+1)
+			if err != nil {
 				if budget <= 0 || ctx.Err() != nil {
-					return false, e
+					return false, err
 				}
-				result.Warnings = append(result.Warnings, fmt.Sprintf("%s: %v", child, e))
-				// Do not select a fallback ancestor while some descendants were unreadable.
+				result.Warnings = append(result.Warnings, fmt.Sprintf("%s: %v", child, err))
 				found = true
 				continue
 			}
-			if !yes && depth == 0 {
-				result.Items = append(result.Items, ProjectCandidate{Path: child, Name: entry.Name(), Kind: "directory"})
-				yes = true
+			if !yes {
+				if depth == 0 {
+					result.Items = append(result.Items, p)
+				} else {
+					loose = append(loose, p)
+				}
 			}
 			found = found || yes
 		}
+		if depth == 0 || found {
+			if depth == 0 && !found && len(result.Items) == 0 && len(skipped) == 0 {
+				// A plain folder of loose files stays one continuously watched source.
+				result.Items = append(result.Items, ProjectCandidate{Path: dir, Name: filepath.Base(dir), Kind: "directory"})
+			} else {
+				result.Remainder = append(result.Remainder, loose...)
+				result.Warnings = append(result.Warnings, skipped...)
+			}
+		}
 		return found, nil
 	}
-	_, e = scan(parent, 0)
+	_, err = scan(parent, 0)
 	sort.Slice(result.Items, func(i, j int) bool { return result.Items[i].Path < result.Items[j].Path })
-	return result, e
+	sort.Slice(result.Remainder, func(i, j int) bool { return result.Remainder[i].Path < result.Remainder[j].Path })
+	return result, err
 }
 
 type GitState struct {

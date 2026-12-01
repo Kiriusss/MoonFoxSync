@@ -87,11 +87,15 @@ func projects(ctx context.Context, s *engine.Store, args []string) (any, error) 
 	case "status":
 		f := flags("project status")
 		refresh := f.Bool("refresh-git", false, "")
+		fresh := f.Bool("fresh-git", false, "立即查询上游")
 		if e := parse(f, args[1:]); e != nil {
 			return nil, e
 		}
+		if *fresh {
+			return s.FreshProjectStates(ctx)
+		}
 		return s.ProjectStates(ctx, *refresh)
-	case "list", "import", "includes", "checkout":
+	case "list", "import", "includes", "checkout", "receive":
 		if len(args) < 2 {
 			return nil, errors.New("需要资料库 ID")
 		}
@@ -106,6 +110,23 @@ func projects(ctx context.Context, s *engine.Store, args []string) (any, error) 
 				return nil, e
 			}
 			return r.Projects(ctx, id)
+		case "receive":
+			f := flags("project receive")
+			apply := f.String("apply", "", "确认预览凭据")
+			end := f.String("end", "", "结束中断的接收并保留当前文件")
+			if e := parse(f, args[2:]); e != nil {
+				return nil, e
+			}
+			if *apply != "" && *end != "" {
+				return nil, errors.New("接收和结束接收不能同时使用")
+			}
+			if *end != "" {
+				return s.EndReceive(ctx, id, *end)
+			}
+			if *apply != "" {
+				return s.ApplyReceive(ctx, id, *apply)
+			}
+			return s.PreviewReceive(ctx, id)
 		case "checkout":
 			f := flags("project checkout")
 			to := f.String("to", "", "")

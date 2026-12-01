@@ -8,6 +8,7 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"path/filepath"
 	"time"
 
 	"kirius.local/kiriusdrive/internal/objectfmt"
@@ -192,16 +193,26 @@ func (s *Store) collectLibraryObjects(ctx context.Context) (int, error) {
 	if err != nil {
 		return 0, err
 	}
+	dirs := make(map[string]struct{})
 	for _, c := range items {
 		if !goodRef(c.ref) {
 			return 0, errors.New("无效的回收对象")
 		}
 		if !c.shared {
-			if err = os.Remove(s.path(c.ref)); err != nil && !os.IsNotExist(err) {
+			path := s.path(c.ref)
+			if err = os.Remove(path); err != nil && !os.IsNotExist(err) {
 				return 0, err
 			}
+			dirs[filepath.Dir(path)] = struct{}{}
 		}
 		if _, err = tx.ExecContext(ctx, "DELETE FROM removed_library_objects WHERE kind=? AND digest=?", c.ref.Kind, c.ref.Digest); err != nil {
+			return 0, err
+		}
+	}
+	// Persist each shard's unlink before acknowledging the work in SQLite.
+	// A never-uploaded offer can name a shard that was never created.
+	for dir := range dirs {
+		if err := syncDir(dir); err != nil && !os.IsNotExist(err) {
 			return 0, err
 		}
 	}

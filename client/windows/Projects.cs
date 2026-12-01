@@ -131,6 +131,7 @@ internal sealed partial class MainWindow
         projectView = new ProjectView(async delegate { await Run(ImportProjects); },
                                       async delegate { await Run(OpenProjectLibrary); }, LocalTime);
         projectView.AddAction("版本时间线…", async delegate { await Run(ProjectTimeline); });
+        projectView.AddAction("接收 NAS 版本到原目录…", async delegate { await Run(ReceiveProject); });
         projectView.AddAction("接收 NAS 主线到新目录…", async delegate { await Run(CheckoutProject); });
         projectView.AddSeparator();
         projectView.AddAction("检查 Git 上游…", async delegate { await Run(CheckProjectGit); }, true);
@@ -183,7 +184,7 @@ internal sealed partial class MainWindow
         }
         var discovery = await Bridge.Call(null, "project", "discover", "--path", root);
         var candidates =
-            discovery.Rows()
+            discovery.Rows().Concat(discovery.ContainsKey("remainder") ? discovery.Rows("remainder") : new List<Record>())
                 .Select(r => new ImportProject { Name = r.Field("name"), Path = r.Field("path"),
                                                  Kind = r.Field("kind"), Origin = r.Field("origin"),
                                                  SourceKey = r.Field("sourceKey") })
@@ -309,6 +310,38 @@ internal sealed partial class MainWindow
         }
         DisplayPage("libraries");
         await SelectUnit();
+    }
+    async Task ReceiveProject()
+    {
+        var row = SelectedProject();
+        string unit = row.Field("unitId");
+        var plan = await Bridge.Call(null, "project", "receive", unit);
+        string token = plan.Field("token");
+        if (plan.Field("base") == plan.Field("head")) { status.Text = "本机已接收当前主线"; return; }
+        bool pending = String.Equals(plan.Field("pending"),"true",StringComparison.OrdinalIgnoreCase);
+        var conflicts = Strings(plan,"conflicts").ToList();
+        var changes = plan.Rows("changes");
+        var text = String.Join(Environment.NewLine,conflicts.Concat(changes.Select(v => v.Field("action")+" · "+v.Field("path"))));
+        using (var dialog = new Form { Text="原目录接收预览", ClientSize=new Size(680,420),
+                                      StartPosition=FormStartPosition.CenterParent, Font=Style.Type(9) })
+        {
+            var body=Column(); dialog.Controls.Add(body);
+            Row(body,Occupy(Style.Text(pending ? "原目录接收尚未完成" : "文件变化 "+changes.Count+" · 冲突 "+conflicts.Count,11,true,Style.Ink)),40);
+            Row(body,new TextBox { Dock=DockStyle.Fill, Multiline=true, ReadOnly=true, ScrollBars=ScrollBars.Vertical,Text=text },-1);
+            var actions=Bar();
+            var apply=new Button { Text=pending?"继续接收":"确认接收到原目录", AutoSize=true, Enabled=conflicts.Count==0 && token!="", DialogResult=DialogResult.OK };
+            actions.Controls.Add(apply);
+            if(pending) actions.Controls.Add(new Button {Text="结束并保留当前文件",AutoSize=true, DialogResult=DialogResult.Abort});
+            actions.Controls.Add(new Button {Text="取消",AutoSize=true,DialogResult=DialogResult.Cancel});
+            Row(body,actions,42);
+            var choice=dialog.ShowDialog(this);
+            if(choice!=DialogResult.OK && choice!=DialogResult.Abort)return;
+            if(choice==DialogResult.Abort && MessageBox.Show(this,"已接收的内容将作为本机修改保留。","结束接收",MessageBoxButtons.OKCancel)!=DialogResult.OK)return;
+            var receipt=await Bridge.Call(null,"project","receive",unit,choice==DialogResult.Abort?"--end":"--apply",token);
+            await shell.RefreshProjects(false);
+            RenderProjects();
+            status.Text=(choice==DialogResult.Abort?"已结束接收":"已接收到原目录")+" · 原件备存于 "+receipt.Field("backup");
+        }
     }
     async Task CheckoutProject()
     {
