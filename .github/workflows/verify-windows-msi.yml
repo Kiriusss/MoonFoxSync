@@ -69,7 +69,9 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           $compiler = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
           $exe = Join-Path $env:RUNNER_TEMP 'SourceEventsCheck.exe'
-          & $compiler /nologo /target:exe "/out:$exe" client/windows/SourceEvents.cs tests/windows/SourceEventsCheck.cs
+          $source = (Resolve-Path -LiteralPath 'client\windows\SourceEvents.cs').ProviderPath
+          $test = (Resolve-Path -LiteralPath 'tests\windows\SourceEventsCheck.cs').ProviderPath
+          & $compiler /nologo /target:exe "/out:$exe" $source $test
           & $exe
       - name: Verify Windows Installer and the installed GUI
         run: |
